@@ -20,9 +20,10 @@ use crate::{
 
 /// Blocks buffered for receivers between capture and their send tasks.
 ///
-/// Two blocks are 20 ms: enough that a receiver waking a few milliseconds late
-/// still sees fresh audio, while an older block is dropped rather than queued.
-const CAPTURE_BROADCAST_CAPACITY: usize = 2;
+/// Eight blocks are 80 ms: enough that brief scheduler or UI stalls do not drop
+/// audio blocks, while a genuinely stalled receiver still skips old audio via
+/// `Lagged` rather than growing delay unbounded.
+const CAPTURE_BROADCAST_CAPACITY: usize = 8;
 
 /// One shared WASAPI capture feeding every connected receiver.
 ///
@@ -366,7 +367,8 @@ mod broadcast_tests {
             let mut fast = blocks.subscribe();
             let mut slow = blocks.subscribe();
 
-            for timestamp in 0..6 {
+            let total_blocks = (CAPTURE_BROADCAST_CAPACITY + 4) as u64;
+            for timestamp in 0..total_blocks {
                 blocks.send(Arc::new(block(timestamp))).unwrap();
                 // The healthy receiver keeps pace with capture.
                 assert_eq!(fast.recv().await.unwrap().timestamp, timestamp);

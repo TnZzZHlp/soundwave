@@ -16,7 +16,7 @@ internal class AudioTrackPlayback(
         private const val SAMPLE_RATE = 48_000
         private const val CHANNELS = 2
         private const val CHUNK_FRAMES = SAMPLE_RATE / 200
-        private const val BUFFER_FRAMES = CHUNK_FRAMES * 2
+        private const val BUFFER_FRAMES = CHUNK_FRAMES * 4
         private const val WRITE_TIMEOUT_MS = 1000L
     }
 
@@ -100,14 +100,22 @@ internal class AudioTrackPlayback(
             val available = NativeBridge.nativeReadPcm(session, output)
             if (NativeBridge.nativeGetPlaybackRequest(session) != request) continue
             if (available == 0) {
-                if (playing) {
-                    track.pause()
-                    track.flush()
-                    playing = false
+                if (request != 0L) {
+                    if (playing) {
+                        track.pause()
+                        track.flush()
+                        playing = false
+                    }
+                    NativeBridge.nativeReportPlayback(session, request, false)
+                    Thread.sleep(2)
+                    continue
                 }
-                if (request != 0L) NativeBridge.nativeReportPlayback(session, request, false)
-                Thread.sleep(2)
-                continue
+                if (!playing) {
+                    Thread.sleep(2)
+                    continue
+                }
+                // Keep AudioTrack running with the zero-filled silence chunk during
+                // transient rebuffering so we avoid pause/flush/play hardware restarts.
             }
 
             var offset = 0

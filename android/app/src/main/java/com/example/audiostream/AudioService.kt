@@ -5,9 +5,11 @@ import android.app.Service
 import android.content.Intent
 import android.media.AudioManager
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import kotlin.math.abs
 
@@ -29,6 +31,7 @@ class AudioService : Service() {
     private var resourceSession = 0L
     private var retryPlaybackAt = 0L
     private var wifiLock: WifiManager.WifiLock? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private var reconnectRequested = false
     private var currentServer = ""
     private var lastNotifiedState = Int.MIN_VALUE
@@ -195,19 +198,44 @@ class AudioService : Service() {
 
     @Suppress("DEPRECATION")
     private fun acquireWifiLock() {
-        if (wifiLock?.isHeld == true) return
-        releaseWifiLock()
-        val manager = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager ?: return
-        wifiLock = manager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Soundwave:streaming").apply {
-            setReferenceCounted(false)
-            acquire()
+        if (wifiLock?.isHeld != true) {
+            releaseWifiLockOnly()
+            val manager = applicationContext.getSystemService(WIFI_SERVICE) as? WifiManager
+            if (manager != null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = manager.createWifiLock(mode, "Soundwave:streaming").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+        }
+        if (wakeLock?.isHeld != true) {
+            val powerManager = applicationContext.getSystemService(POWER_SERVICE) as? PowerManager
+            if (powerManager != null) {
+                wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Soundwave:streaming").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
         }
     }
 
-    private fun releaseWifiLock() {
+    private fun releaseWifiLockOnly() {
         wifiLock?.let { lock ->
             if (lock.isHeld) lock.release()
         }
         wifiLock = null
+    }
+
+    private fun releaseWifiLock() {
+        releaseWifiLockOnly()
+        wakeLock?.let { lock ->
+            if (lock.isHeld) lock.release()
+        }
+        wakeLock = null
     }
 }

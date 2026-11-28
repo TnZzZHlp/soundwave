@@ -124,12 +124,14 @@ fn capture_loop(
         TARGET_CHANNELS,
         None,
     );
-    let (_, minimum_period) = audio_client.get_periods()?;
-    // Request the shortest shared-mode device buffer; BlockAssembler still
-    // preserves the documented 10 ms capture queue on the wire.
+    let (default_period, _minimum_period) = audio_client.get_periods()?;
+    // Request a 20 ms (or 2x default period) WASAPI shared-mode buffer to
+    // prevent driver ring overruns under OS scheduling jitter. Event-driven
+    // capture still wakes on every device period, so this adds no latency.
+    let buffer_duration = default_period.saturating_mul(2).max(200_000);
     audio_client.initialize_client(
         &target_format,
-        minimum_period,
+        buffer_duration,
         &Direction::Capture,
         &ShareMode::Shared,
         true,
@@ -143,7 +145,7 @@ fn capture_loop(
     let mut converted = Vec::with_capacity(raw.len() / std::mem::size_of::<f32>());
     let mut assembler = BlockAssembler::default();
     audio_client.start_stream()?;
-    let mut next_device_check = Instant::now() + Duration::from_secs(1);
+    let mut next_device_check = Instant::now() + Duration::from_secs(3);
 
     let capture_result = loop {
         if stop.is_cancelled() {
@@ -166,7 +168,7 @@ fn capture_loop(
             if get_default_device(&Direction::Render)?.get_id()? != device_id {
                 break Err(AudioError::DefaultDeviceChanged);
             }
-            next_device_check = Instant::now() + Duration::from_secs(1);
+            next_device_check = Instant::now() + Duration::from_secs(3);
         }
 
         loop {

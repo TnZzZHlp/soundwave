@@ -83,8 +83,20 @@ impl JitterBuffer {
             .saturating_add(additional_packets.max(1))
             .min(maximum_packets);
         self.max_packets = self.target_packets.saturating_mul(3).max(4);
-        self.started = false;
         true
+    }
+
+    /// Maximum out-of-order packets to wait before declaring a missing packet
+    /// lost. Kept strictly below `target_packets` once target >= 3 so a single
+    /// lost datagram does not drain the entire PCM ring buffer.
+    const fn reorder_wait_packets(&self) -> usize {
+        if self.target_packets <= 2 {
+            self.target_packets
+        } else if self.target_packets == 3 {
+            2
+        } else {
+            3
+        }
     }
 
     fn drain_ready(&mut self) -> Vec<JitterOutput> {
@@ -115,7 +127,9 @@ impl JitterBuffer {
                 self.expected_sequence = Some(next_sequence);
                 continue;
             }
-            if self.packets.len() < self.target_packets && self.packets.len() < self.max_packets {
+            if self.packets.len() < self.reorder_wait_packets()
+                && self.packets.len() < self.max_packets
+            {
                 break;
             }
 
@@ -214,6 +228,34 @@ mod tests {
         assert!(jitter.increase_target(2, 5));
         assert_eq!(jitter.target_packets(), 5);
         assert!(!jitter.increase_target(2, 5));
+    }
+
+    #[test]
+    fn increasing_target_after_start_does_not_stall_playback() {
+        let mut jitter = JitterBuffer::new(2);
+        let _ = jitter.push(packet(0));
+        assert_eq!(sequences(jitter.push(packet(1))), vec![0, 1]);
+        assert!(jitter.is_started());
+
+        assert!(jitter.increase_target(2, 10));
+        assert!(jitter.is_started());
+        assert_eq!(sequences(jitter.push(packet(2))), vec![2]);
+    }
+
+    #[test]
+    fn single_lost_packet_does_not_wait_for_full_large_target() {
+        let mut jitter = JitterBuffer::new(10);
+        for seq in 0..10 {
+            let _ = jitter.push(packet(seq));
+        }
+        assert!(jitter.is_started());
+
+        // Packet 10 is lost; arriving 11, 12 wait for minor reordering, then 13
+        // triggers silence for 10 and flushes 11..=13 without draining a 10-packet ring.
+        assert!(jitter.push(packet(11)).is_empty());
+        assert!(jitter.push(packet(12)).is_empty());
+        assert_eq!(sequences(jitter.push(packet(13))), vec![0, 11, 12, 13]);
+        assert_eq!(jitter.lost_packets(), 1);
     }
 
     #[test]

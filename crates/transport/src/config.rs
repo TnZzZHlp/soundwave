@@ -14,11 +14,13 @@ use sha2::{Digest, Sha256};
 
 use crate::TransportError;
 
-/// Keep only a few 10 ms PCM datagrams queued so congestion drops stale audio.
-const REALTIME_DATAGRAM_BUFFER_BYTES: usize = 8 * 1024;
+/// Keep enough PCM datagrams queued to absorb short Wi-Fi bursts up to the
+/// client's 100 ms max jitter window, while still dropping stale audio under
+/// sustained congestion.
+const REALTIME_DATAGRAM_BUFFER_BYTES: usize = 24 * 1024;
 const _: () = assert!(
-    REALTIME_DATAGRAM_BUFFER_BYTES >= 4 * (1_920 + 12)
-        && REALTIME_DATAGRAM_BUFFER_BYTES <= 8 * (1_920 + 12),
+    REALTIME_DATAGRAM_BUFFER_BYTES >= 10 * (1_920 + 12)
+        && REALTIME_DATAGRAM_BUFFER_BYTES <= 16 * (1_920 + 12),
 );
 
 /// Certificate DER and its SHA-256 fingerprint used to pair an Android client.

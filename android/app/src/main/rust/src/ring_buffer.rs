@@ -4,10 +4,15 @@ use crossbeam_queue::ArrayQueue;
 
 use audio_stream_protocol::{CHANNELS, SAMPLE_RATE};
 
-/// Supports the largest automatic jitter target. This is only a hard
-/// stale-audio ceiling; normal occupancy follows the adaptive target.
+/// Extra headroom above `MAX_JITTER_BUFFER_MS` so bursty Wi-Fi arrivals do not
+/// immediately overwrite the oldest samples when the adaptive target is at max.
+const PCM_RING_HEADROOM_MS: usize = 60;
+
+/// Supports the largest automatic jitter target plus burst headroom. This is
+/// only a hard stale-audio ceiling; normal occupancy follows the adaptive target.
 pub const PCM_RING_CAPACITY_SAMPLES: usize =
-    SAMPLE_RATE as usize * CHANNELS as usize * crate::MAX_JITTER_BUFFER_MS / 1_000;
+    SAMPLE_RATE as usize * CHANNELS as usize * (crate::MAX_JITTER_BUFFER_MS + PCM_RING_HEADROOM_MS)
+        / 1_000;
 
 /// A lock-free bounded PCM ring. Its public methods only need `&self`, so the
 /// network producer and Kotlin's `AudioTrack` writer never contend on a mutex.

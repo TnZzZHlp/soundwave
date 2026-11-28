@@ -24,9 +24,10 @@ use crate::audio::PcmBlock;
 
 use super::silence::SilenceDetector;
 
-/// Smallest shared-capture buffer that still keeps one 10 ms block available
-/// for every receiver without accumulating delay.
-pub const FRAME_QUEUE_CAPACITY: usize = 1;
+/// Bounded shared-capture queue between the WASAPI thread and fan-out thread.
+/// Four 10 ms blocks absorb multi-block WASAPI wake-ups and OS scheduling
+/// jitter without letting latency grow unbounded.
+pub const FRAME_QUEUE_CAPACITY: usize = 4;
 
 pub use crate::audio::transmission::AudioTransmissionGate;
 
