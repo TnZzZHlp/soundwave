@@ -17,11 +17,19 @@ pub(crate) fn run(model: crate::application::state::ServerState) -> anyhow::Resu
     let shutdown = model.shutdown.clone();
     let volume = model.volume.clone();
     let (sender, receiver) = mpsc::sync_channel(16);
-    let tray = tray::Tray::new(sender, model.transmission.clone())?;
+    let icons = match crate::icon::AppIcons::new() {
+        Ok(icons) => Some(Rc::new(icons)),
+        Err(error) => {
+            tracing::warn!(%error, "could not create application icons");
+            None
+        }
+    };
+    let tray = tray::Tray::new(sender, model.transmission.clone(), icons.clone())?;
     let failure = Rc::new(RefCell::new(None));
     let startup_failure = failure.clone();
     Application::new().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1040.), px(820.)), cx);
+        let window_icons = icons.clone();
         let result = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -34,7 +42,13 @@ pub(crate) fn run(model: crate::application::state::ServerState) -> anyhow::Resu
                 ..Default::default()
             },
             move |window, cx| {
-                cx.new(|cx| dashboard::Dashboard::new(model, tray, receiver, window, cx))
+                let enabled = model.transmission.is_enabled();
+                if let Some(icons) = &window_icons {
+                    native::set_window_icons(window, icons.for_enabled(enabled));
+                }
+                cx.new(|cx| {
+                    dashboard::Dashboard::new(model, tray, window_icons, receiver, window, cx)
+                })
             },
         );
         match result {

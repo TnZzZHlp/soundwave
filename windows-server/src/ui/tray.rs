@@ -1,4 +1,4 @@
-use std::{cell::RefCell, mem::size_of, sync::mpsc::SyncSender};
+use std::{cell::RefCell, mem::size_of, rc::Rc, sync::mpsc::SyncSender};
 
 use anyhow::{Context, Result};
 use windows::{
@@ -7,15 +7,17 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Shell::{
-                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
-                NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
+                NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+                NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+                Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, GetCursorPos, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING,
-                PostMessageW, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-                TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINDOW_EX_STYLE, WM_APP,
-                WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+                DestroyWindow, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
+                MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
+                SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+                WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+                WNDCLASSW, WS_OVERLAPPED,
             },
         },
     },
@@ -23,7 +25,7 @@ use windows::{
 };
 
 use super::model::{Command, Page};
-use crate::audio::transmission::AudioTransmissionGate;
+use crate::{audio::transmission::AudioTransmissionGate, icon::AppIcons};
 
 const CALLBACK: u32 = WM_APP + 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -31,6 +33,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 struct State {
     sender: SyncSender<Command>,
     transmission: AudioTransmissionGate,
+    icons: Option<(HICON, HICON)>,
     taskbar_created: u32,
     version_4: bool,
 }
@@ -41,10 +44,15 @@ thread_local! {
 
 pub(super) struct Tray {
     hwnd: HWND,
+    _icons: Option<Rc<AppIcons>>,
 }
 
 impl Tray {
-    pub fn new(sender: SyncSender<Command>, transmission: AudioTransmissionGate) -> Result<Self> {
+    pub fn new(
+        sender: SyncSender<Command>,
+        transmission: AudioTransmissionGate,
+        icons: Option<Rc<AppIcons>>,
+    ) -> Result<Self> {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -70,11 +78,21 @@ impl Tray {
             )
         }
         .context("无法创建托盘窗口")?;
-        let tray = Self { hwnd };
+        let icon_handles = icons.as_deref().map(|icons| {
+            (
+                icons.for_enabled(true).small(),
+                icons.for_enabled(false).small(),
+            )
+        });
+        let tray = Self {
+            hwnd,
+            _icons: icons,
+        };
         STATE.with(|state| {
             *state.borrow_mut() = Some(State {
                 sender,
                 transmission,
+                icons: icon_handles,
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
                 version_4: false,
             })
@@ -82,25 +100,59 @@ impl Tray {
         add_icon(hwnd)?;
         Ok(tray)
     }
+
+    pub fn sync_icon(&self, enabled: bool) {
+        if let Err(error) = update_icon(self.hwnd, enabled) {
+            tracing::warn!(%error, "could not update tray icon");
+        }
+    }
+}
+
+fn current_icon_and_tip(enabled: bool) -> Result<(HICON, &'static str)> {
+    let custom = STATE.with(|state| {
+        state.borrow().as_ref().and_then(|state| {
+            state
+                .icons
+                .map(|(active, muted)| if enabled { active } else { muted })
+        })
+    });
+    let icon = match custom {
+        Some(icon) => icon,
+        None => unsafe { LoadIconW(None, IDI_APPLICATION) }?,
+    };
+    let tip = if enabled {
+        "Soundwave 服务端（音频已启用）：单击暂停音频"
+    } else {
+        "Soundwave 服务端（音频已暂停）：单击启用音频"
+    };
+    Ok((icon, tip))
+}
+
+fn fill_tip(data: &mut NOTIFYICONDATAW, tip: &str) {
+    data.szTip.fill(0);
+    for (slot, unit) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+        *slot = unit;
+    }
 }
 
 fn add_icon(hwnd: HWND) -> Result<()> {
+    let enabled = STATE.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_none_or(|state| state.transmission.is_enabled())
+    });
+    let (icon, tip) = current_icon_and_tip(enabled)?;
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_SHOWTIP | NIF_TIP,
         uCallbackMessage: CALLBACK,
-        hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }?,
+        hIcon: icon,
         ..Default::default()
     };
-    for (slot, unit) in data
-        .szTip
-        .iter_mut()
-        .zip("Soundwave 服务端：单击启用或暂停音频".encode_utf16())
-    {
-        *slot = unit;
-    }
+    fill_tip(&mut data, tip);
     anyhow::ensure!(
         unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool(),
         "无法添加托盘图标"
@@ -112,6 +164,24 @@ fn add_icon(hwnd: HWND) -> Result<()> {
             state.version_4 = version_4;
         }
     });
+    Ok(())
+}
+
+fn update_icon(hwnd: HWND, enabled: bool) -> Result<()> {
+    let (icon, tip) = current_icon_and_tip(enabled)?;
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_SHOWTIP | NIF_TIP,
+        hIcon: icon,
+        ..Default::default()
+    };
+    fill_tip(&mut data, tip);
+    anyhow::ensure!(
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool(),
+        "无法更新托盘图标"
+    );
     Ok(())
 }
 

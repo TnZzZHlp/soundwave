@@ -1,7 +1,8 @@
-use std::{sync::mpsc::Receiver, time::Duration};
+use std::{rc::Rc, sync::mpsc::Receiver, time::Duration};
 
 use gpui::{prelude::*, *};
 use qrcodegen::QrCode;
+use windows::Win32::Foundation::HWND;
 
 use super::{
     controls::SliderKind,
@@ -9,6 +10,7 @@ use super::{
     native, qr,
     tray::Tray,
 };
+use crate::icon::AppIcons;
 
 #[derive(Clone, Copy)]
 pub(super) struct Colors {
@@ -55,10 +57,13 @@ pub(super) struct Dashboard {
     pub(super) controller: Controller,
     pub(super) calibration_window:
         Option<WindowHandle<super::calibration_window::CalibrationWindow>>,
+    pub(super) icons: Option<Rc<AppIcons>>,
+    main_hwnd: Option<HWND>,
+    last_audio_enabled: bool,
     matrix: Result<QrCode, String>,
     pub colors: Colors,
     pub dragging: Option<SliderKind>,
-    _tray: Tray,
+    tray: Tray,
     _poll: Task<()>,
 }
 
@@ -66,6 +71,7 @@ impl Dashboard {
     pub fn new(
         model: crate::application::state::ServerState,
         tray: Tray,
+        icons: Option<Rc<AppIcons>>,
         receiver: Receiver<Command>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -91,6 +97,7 @@ impl Dashboard {
                         this.dispatch(command, window, cx);
                     }
                     this.controller.refresh();
+                    this.sync_icons(cx);
                     if this.controller.server.shutdown.is_cancelled() {
                         this.controller.server.calibration.cancel();
                         cx.quit();
@@ -104,14 +111,39 @@ impl Dashboard {
                 }
             }
         });
+        let main_hwnd = native::hwnd(window).ok();
+        let last_audio_enabled = model.transmission.is_enabled();
         Self {
             controller: Controller::new(model),
             calibration_window: None,
+            icons,
+            main_hwnd,
+            last_audio_enabled,
             matrix,
             colors: Colors::for_window(window),
             dragging: None,
-            _tray: tray,
+            tray,
             _poll: poll,
+        }
+    }
+
+    fn sync_icons(&mut self, cx: &mut Context<Self>) {
+        let enabled = self.controller.server.transmission.is_enabled();
+        if enabled == self.last_audio_enabled {
+            return;
+        }
+        self.last_audio_enabled = enabled;
+        self.tray.sync_icon(enabled);
+        if let Some(icons) = self.icons.clone() {
+            let pair = icons.for_enabled(enabled);
+            if let Some(hwnd) = self.main_hwnd {
+                native::set_hwnd_icons(hwnd, pair);
+            }
+            if let Some(handle) = self.calibration_window {
+                let _ = handle.update(cx, |_, cal_window, _| {
+                    native::set_window_icons(cal_window, pair);
+                });
+            }
         }
     }
 
@@ -160,6 +192,7 @@ impl Dashboard {
             _ => {}
         }
         self.controller.command(command);
+        self.sync_icons(cx);
         cx.notify();
     }
 

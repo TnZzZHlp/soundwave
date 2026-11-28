@@ -85,6 +85,8 @@ impl Dashboard {
             return;
         }
         let owner = cx.entity();
+        let icons = self.icons.clone();
+        let audio_enabled = self.controller.server.transmission.is_enabled();
         let bounds = Bounds::centered(None, size(px(1000.), px(800.)), cx);
         cx.defer(move |cx| {
             let window_owner = owner.clone();
@@ -98,7 +100,12 @@ impl Dashboard {
                     }),
                     ..Default::default()
                 },
-                move |window, cx| cx.new(|cx| CalibrationWindow::new(window_owner, window, cx)),
+                move |window, cx| {
+                    if let Some(icons) = &icons {
+                        native::set_window_icons(window, icons.for_enabled(audio_enabled));
+                    }
+                    cx.new(|cx| CalibrationWindow::new(window_owner, window, cx))
+                },
             );
             owner.update(cx, |parent, cx| {
                 match result {

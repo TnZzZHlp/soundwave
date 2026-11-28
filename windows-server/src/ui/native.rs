@@ -5,14 +5,17 @@ use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, LPARAM, WPARAM},
         UI::WindowsAndMessaging::{
-            IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_OKCANCEL,
-            MessageBoxW, SW_HIDE, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            ICON_BIG, ICON_SMALL, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
+            MB_OKCANCEL, MessageBoxW, SW_HIDE, SW_RESTORE, SendMessageW, SetForegroundWindow,
+            ShowWindow, WM_SETICON,
         },
     },
     core::{HSTRING, w},
 };
+
+use crate::icon::IconPair;
 
 pub(super) fn hwnd(window: &Window) -> Result<HWND> {
     match HasWindowHandle::window_handle(window)
@@ -34,6 +37,31 @@ pub(super) fn show(window: &Window) {
     if let Ok(hwnd) = hwnd(window) {
         let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
         let _ = unsafe { SetForegroundWindow(hwnd) };
+    }
+}
+
+pub(super) fn set_hwnd_icons(hwnd: HWND, icons: &IconPair) {
+    let _ = unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_SMALL as usize)),
+            Some(LPARAM(icons.small().0 as isize)),
+        )
+    };
+    let _ = unsafe {
+        SendMessageW(
+            hwnd,
+            WM_SETICON,
+            Some(WPARAM(ICON_BIG as usize)),
+            Some(LPARAM(icons.large().0 as isize)),
+        )
+    };
+}
+
+pub(super) fn set_window_icons(window: &Window, icons: &IconPair) {
+    if let Ok(hwnd) = hwnd(window) {
+        set_hwnd_icons(hwnd, icons);
     }
 }
 
