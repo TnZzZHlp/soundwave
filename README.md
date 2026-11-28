@@ -47,7 +47,7 @@ The live path is deliberately bounded. If the capture queue or PCM ring is full,
 
 The Android client starts with a 20 ms jitter target. When it detects playback underruns or packets arriving too late, it automatically increases the target by 10 ms, up to 100 ms, and briefly re-buffers. The client tolerates small reordering, converts a confirmed missing sequence to silence, and never waits forever for a lost packet.
 
-The server notification-area menu can raise or lower the connected phone's media volume by one system step. These commands travel over the reliable control stream and change Android's media volume directly; they do not apply a private `AudioTrack` gain. With one phone connected the menu adjusts that phone's raw system volume.
+Use the server dashboard to adjust media volume. With one phone connected, its slider changes the phone's system media volume directly. With multiple phones, the master device's slider adjusts the group using a saved calibration profile. These commands travel over the reliable control stream; they do not apply a private `AudioTrack` gain.
 
 The calibration profile is a multi-phone feature. While exactly one phone is connected the server streams to it directly at whatever system media volume the phone already has, and no calibration profile is needed or consulted. That bypass is granted once the phone reports a usable device status, and it is not revoked when a second phone connects: the first phone keeps playing, while the newly joined phone waits until it matches a saved profile role with confirmed volumes. When the second phone leaves, the remaining phone continues without a gap.
 
@@ -145,21 +145,23 @@ $env:RUST_LOG = "info"
 target\release\audio-stream-server.exe
 ```
 
-By default it listens at `0.0.0.0:48400`. To choose another bind address or identity directory:
+By default it listens on all IPv4 interfaces through a single QUIC socket bound to `0.0.0.0:48400`. To change the bind address or identity directory:
 
 ```powershell
 audio-stream-server --bind 0.0.0.0:48400 --identity-dir C:\SoundwaveIdentity
 ```
 
-The normal server executable uses the Windows GUI subsystem, so launching it from Explorer opens no terminal window. Instead, **Soundwave Server** opens as a taskbar window and adds a notification-area icon. The dashboard shows a pairing QR code containing a reachable IPv4 LAN endpoint, the actual QUIC port, and the public SHA-256 certificate pin; it never contains the certificate private key or session credentials. **Server information** shows the same pairing endpoint and full fingerprint as a manual fallback. Closing the dashboard hides it while the server keeps running. Right-click the notification-area icon to restore the server window, raise or lower the connected phone's media volume, disable or enable the service, open **Server information**, open **Settings**, or exit the server. Disabling the service keeps an existing phone connection alive but stops new PCM datagrams; after its existing small audio buffer drains, the phone plays silence until the service is enabled again.
+The normal server executable uses the Windows GUI subsystem, so launching it from Explorer opens no terminal window. Instead, **Soundwave Server** opens as a taskbar window and adds a notification-area icon. The dashboard shows the selected IPv4 pairing endpoint and a QR code containing that address, the actual QUIC port, and the public SHA-256 certificate pin; it never contains the certificate private key or session credentials. For manual pairing, use the endpoint shown next to the QR code and the full fingerprint under **Server information**. Closing the dashboard hides it while the server keeps running. Left-click the notification-area icon to pause or enable audio without opening the dashboard. Right-click it to find the same audio toggle, show the dashboard, open **Server information** or **Settings**, or exit the server. Pausing audio keeps phones connected but stops new PCM datagrams; after their audio buffers drain, the phones play silence until audio is enabled again.
 
-The server automatically chooses one suitable IPv4 LAN adapter for the QR code. If a VPN, virtual adapter, or multiple equally suitable adapters make the choice ambiguous, it leaves the QR code unavailable rather than pairing the phone with a potentially wrong address. Start the server with an explicit advertised address in that case:
+With the default wildcard bind, the server lists all usable IPv4 addresses from active non-loopback, non-tunnel adapters at startup. Addresses on adapters with an IPv4 gateway come first, with private addresses preferred within each group. If more than one address is available, the dashboard selects the first by default. Click the IP reachable from your phone to update the QR code, displayed endpoint, and **Copy pairing link** together. This does not change the listener or interrupt existing connections.
+
+To advertise only one address without changing where the server listens, pass `--pairing-host`:
 
 ```powershell
 audio-stream-server --pairing-host 192.168.1.100
 ```
 
-`--pairing-host` affects only the QR code; it does not change the QUIC listen socket. Use **Exit** in the dashboard or notification-area menu to stop a GUI-launched server.
+A specific IPv4 `--bind` limits the listener and pairing to that address. If both options are specified with a non-wildcard bind, their IPv4 addresses must match for pairing. QR pairing is unavailable with an IPv6 bind. Use **Exit** in the dashboard or notification-area menu to stop a GUI-launched server.
 
 ## Build the Android app
 
@@ -190,14 +192,14 @@ gradle :app:assembleRelease
 
 ## Use the Android app
 
-1. Start the Windows server and leave its pairing QR code visible.
+1. Start the Windows server. If the dashboard lists multiple IPs, select the one reachable from your phone before scanning.
 2. In **Audio Stream**, tap **Scan pairing QR** and scan the code. The app fills the host, port, and TLS fingerprint but does not connect automatically.
 3. Review the populated values, then tap **Connect**.
 4. Allow notification permission when Android asks.
 
 The scanner is built into the app: CameraX opens the camera in a dedicated scan screen and ZXing decodes the frames locally. Nothing is sent to another app or service, and scanning works on devices without Google Play services. The app asks for camera access the first time the scan button is used; without it, the host, port, and fingerprint can still be entered manually.
 
-The app starts a `mediaPlayback` foreground service before connecting and holds a Wi-Fi lock only while a live stream is active. The notification has a **Disconnect** action. Audio continues when the activity is destroyed, the app is switched away from, the screen is off, or the phone is locked. Disconnect stops the QUIC task, clears the ring, stops AudioTrack, releases the Wi-Fi lock, removes the foreground notification, and stops the service. If the stream ends for any other reason (server shutdown, network drop, handshake failure), the client reconnects automatically with an exponential backoff from 1 s to 10 s, retrying indefinitely until the server returns or the user disconnects. During connection attempts and retry backoff, AudioTrack is stopped and the Wi-Fi lock is released; both resume after the stream reaches `Connected`. Use the Windows notification-area menu to change the media volume of every connected phone at once; jitter buffering adjusts automatically on Android. With only one phone connected, the menu adjusts that phone's system volume directly and the calibration profile is not used.
+The app starts a `mediaPlayback` foreground service before connecting and holds a Wi-Fi lock only while a live stream is active. The notification has a **Disconnect** action. Audio continues when the activity is destroyed, the app is switched away from, the screen is off, or the phone is locked. Disconnect stops the QUIC task, clears the ring, stops AudioTrack, releases the Wi-Fi lock, removes the foreground notification, and stops the service. If the stream ends for any other reason (server shutdown, network drop, handshake failure), the client reconnects automatically with an exponential backoff from 1 s to 10 s, retrying indefinitely until the server returns or the user disconnects. During connection attempts and retry backoff, AudioTrack is stopped and the Wi-Fi lock is released; both resume after the stream reaches `Connected`.
 
 The UI shows a conservative estimated latency, current buffer duration, and packet/loss/late/underrun counters. The latency number is an estimate (`RTT / 2 + jitter/ring buffering`), not a claim of exact speaker-output latency.
 
@@ -229,8 +231,8 @@ Allow inbound **UDP 48400** for `audio-stream-server.exe`. QUIC uses UDP; openin
 
 | Symptom | Check |
 | --- | --- |
-| Android cannot connect | Verify both devices are on the same subnet, Windows Firewall permits UDP 48400, and guest/AP isolation is disabled. |
-| Pairing QR is unavailable | Use the shown reason to choose a reachable IPv4 address, then restart with `--pairing-host <IPv4>`. |
+| Android cannot connect | Select the server IP reachable from your phone, verify Windows Firewall permits the listening UDP port (48400 by default), and check that guest/AP isolation is disabled. |
+| Pairing QR is unavailable | Check the reason shown in the dashboard. Use an IPv4 bind and, if needed, restart with a reachable `--pairing-host <IPv4>` compatible with the bind. |
 | QR scan cannot start | Grant camera permission to the app and make sure no other app is holding the camera, or enter the host, port, and fingerprint manually. |
 | Certificate error | Copy the current server fingerprint exactly. Delete neither the server identity directory nor the app’s saved pairing unintentionally. |
 | No sound | Run `--capture-to capture.pcm` and inspect the raw file. Verify Windows is playing through its default output device. |
@@ -244,11 +246,13 @@ Allow inbound **UDP 48400** for `audio-stream-server.exe`. QUIC uses UDP; openin
 
 ## Upgrading
 
-The current protocol version is 8. A server and app that disagree on it refuse the handshake, so upgrade both together: a v0.2 app cannot stream from a v0.1 server, and a v0.1 app cannot stream from a v0.2 server.
+The current protocol version is 9. A server and app that disagree on it refuse the handshake, so upgrade both together: a v0.4 app cannot stream from a v0.3 or earlier server, and a v0.3 or earlier app cannot stream from a v0.4 server.
 
 Version 0.2 added multi-receiver streaming and idle-stream pausing, which raised `PROTOCOL_VERSION` from 5 to 6 for the `AudioIdle` control message; per-device volume control and microphone-assisted calibration then raised it to 8. The Windows TLS identity in `%LOCALAPPDATA%\Soundwave` is unchanged by an upgrade, so the pairing QR code and the fingerprint already stored on each phone keep working.
 
 Version 0.3 changed no wire format: single-device playback is a server-side decision, so a v0.2 app keeps working against a v0.3 server and the protocol version stays 8.
+
+Version 0.4 raised `PROTOCOL_VERSION` to 9 to add session-scoped reconnect handling and control-stream recovery, along with multi-IP pairing selection and single-click tray audio toggling. Upgrade both the Windows server and the Android app together; the stored TLS fingerprint stays valid and does not require re-pairing.
 
 ## Current V0.2 boundaries
 

@@ -255,53 +255,11 @@ impl DeviceControl {
         }
         true
     }
-
-    pub fn reset(&self) {
-        *self
-            .tone
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Tone::default();
-        self.position.store(0, Ordering::Relaxed);
-        self.speaker.store(false, Ordering::Release);
-        self.commands
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        self.reports
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn disconnected_session_cannot_replay_commands_or_tone() {
-        let control = DeviceControl::default();
-        assert!(control.enqueue(42, Some(7)));
-        control.report(DeviceStatus {
-            request_id: 0,
-            device_id: "test".into(),
-            name: "Phone".into(),
-            volume: 5,
-            minimum: 0,
-            maximum: 15,
-            fixed: false,
-            speaker: true,
-            failed: false,
-        });
-        control.set_tone(true);
-        assert!(control.tone_active());
-        let mut pcm = [0; 960];
-        assert!(control.read_tone(&mut pcm));
-        assert!(pcm.iter().all(|s| s.unsigned_abs() <= 3600));
-        control.reset();
-        assert_eq!(control.take_command(), 0);
-        assert!(!control.tone_active());
-    }
 
     #[test]
     fn playback_acknowledgement_requires_the_current_audio_worker_token() {

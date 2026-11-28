@@ -8,6 +8,7 @@ mod device_control;
 mod error;
 mod jitter;
 mod jni;
+mod media_state;
 mod receiver;
 mod ring_buffer;
 mod state;

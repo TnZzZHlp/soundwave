@@ -1,6 +1,6 @@
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, atomic::Ordering},
     time::Duration,
 };
 
@@ -17,23 +17,26 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 use crate::{
     client,
     error::ClientError,
-    ring_buffer::{PCM_RING_CAPACITY_SAMPLES, PcmRingBuffer},
-    state::{ClientState, SharedState},
+    ring_buffer::PCM_RING_CAPACITY_SAMPLES,
+    state::{ClientState, PlaybackSession, SharedState},
 };
 
 static ACTIVE_STATE: ArcSwapOption<SharedState> = ArcSwapOption::const_empty();
-static ACTIVE_RING: ArcSwapOption<PcmRingBuffer> = ArcSwapOption::const_empty();
 static ENGINE: OnceLock<Mutex<Option<NativeEngine>>> = OnceLock::new();
 
 struct NativeEngine {
     runtime: Runtime,
     state: Arc<SharedState>,
-    session: Option<Session>,
+    session: Option<JoinHandle<()>>,
 }
 
-struct Session {
-    task: JoinHandle<()>,
-    ring: Arc<PcmRingBuffer>,
+impl NativeEngine {
+    fn stop(&mut self) {
+        if let Some(task) = self.session.take() {
+            task.abort();
+            let _ = self.runtime.block_on(task);
+        }
+    }
 }
 
 fn engine_slot() -> &'static Mutex<Option<NativeEngine>> {
@@ -65,6 +68,7 @@ pub fn connect(host: &str, port: u16, fingerprint_text: &str) -> Result<(), Clie
     initialize()?;
     let address: SocketAddr = format!("{host}:{port}").parse()?;
     let fingerprint = audio_stream_transport::parse_fingerprint(fingerprint_text)?;
+    let reconnect_token = audio_stream_transport::new_reconnect_token()?;
 
     let mut slot = engine_slot()
         .lock()
@@ -72,22 +76,15 @@ pub fn connect(host: &str, port: u16, fingerprint_text: &str) -> Result<(), Clie
     let engine = slot
         .as_mut()
         .ok_or_else(|| ClientError::Runtime("native engine was not initialized".to_owned()))?;
-    if let Some(previous) = engine.session.take() {
-        previous.task.abort();
-        previous.ring.clear();
-    }
-
-    let ring = Arc::new(PcmRingBuffer::new(PCM_RING_CAPACITY_SAMPLES));
-    ACTIVE_RING.store(Some(ring.clone()));
+    engine.stop();
     ACTIVE_STATE.store(Some(engine.state.clone()));
     engine.state.begin_connecting();
-    let task = engine.runtime.spawn(client::run_session(
+    engine.session = Some(engine.runtime.spawn(client::run_session(
         address,
         fingerprint,
-        ring.clone(),
+        reconnect_token,
         engine.state.clone(),
-    ));
-    engine.session = Some(Session { task, ring });
+    )));
     drop(slot);
     Ok(())
 }
@@ -99,39 +96,38 @@ pub fn disconnect() {
     let Some(engine) = slot.as_mut() else {
         return;
     };
-    if let Some(session) = engine.session.take() {
-        session.task.abort();
-        session.ring.clear();
-    }
-    ACTIVE_RING.store(None);
+    engine.stop();
     engine.state.set(ClientState::Disconnected);
 }
 
 pub fn shutdown() {
-    ACTIVE_RING.store(None);
     let Ok(mut slot) = engine_slot().lock() else {
         return;
     };
     let Some(mut engine) = slot.take() else {
         return;
     };
-    if let Some(session) = engine.session.take() {
-        session.task.abort();
-        session.ring.clear();
-    }
+    engine.stop();
     engine.state.set(ClientState::Disconnected);
     engine.runtime.shutdown_timeout(Duration::from_millis(500));
 }
 
-pub fn read_pcm(output: &mut [i16]) -> usize {
-    if ACTIVE_STATE
-        .load_full()
-        .is_some_and(|state| state.device.read_tone(output))
-    {
-        return output.len();
-    }
-    if let Some(ring) = ACTIVE_RING.load_full() {
-        ring.read_into(output)
+fn active_playback() -> Option<Arc<PlaybackSession>> {
+    ACTIVE_STATE.load().as_ref()?.playback.load_full()
+}
+
+fn playback_for(session: jlong) -> Option<Arc<PlaybackSession>> {
+    let session = u64::try_from(session).ok()?;
+    active_playback().filter(|playback| playback.id == session)
+}
+
+fn read_pcm(session: jlong, output: &mut [i16]) -> usize {
+    if let Some(playback) = playback_for(session) {
+        if playback.device.read_tone(output) {
+            output.len()
+        } else {
+            playback.ring.read_into(output)
+        }
     } else {
         output.fill(0);
         0
@@ -167,12 +163,13 @@ pub fn late_packets() -> u64 {
 }
 
 pub fn underruns() -> u64 {
-    ACTIVE_RING.load_full().map_or(0, |ring| ring.underruns())
+    active_playback().map_or(0, |playback| playback.ring.underruns())
 }
 
 pub fn buffer_duration_ms() -> u64 {
-    ACTIVE_RING.load_full().map_or(0, |ring| {
-        ring.available_samples() as u64 * 1_000 / (u64::from(SAMPLE_RATE) * u64::from(CHANNELS))
+    active_playback().map_or(0, |playback| {
+        playback.ring.available_samples() as u64 * 1_000
+            / (u64::from(SAMPLE_RATE) * u64::from(CHANNELS))
     })
 }
 
@@ -182,18 +179,6 @@ pub fn jitter_buffer_ms() -> u64 {
     } else {
         0
     }
-}
-
-pub fn take_volume_adjustment() -> i32 {
-    engine_slot()
-        .lock()
-        .ok()
-        .and_then(|engine| {
-            engine
-                .as_ref()
-                .map(|engine| engine.state.take_volume_adjustment())
-        })
-        .unwrap_or(0)
 }
 
 pub fn estimated_latency_ms() -> u64 {
@@ -224,8 +209,9 @@ fn with_state(callback: impl FnOnce(&SharedState) -> u64) -> u64 {
 }
 
 fn record_connect_error(error: &ClientError) {
-    if let Ok(slot) = engine_slot().lock() {
-        if let Some(engine) = slot.as_ref() {
+    if let Ok(mut slot) = engine_slot().lock() {
+        if let Some(engine) = slot.as_mut() {
+            engine.stop();
             engine.state.set_error(error);
         }
     }
@@ -296,21 +282,28 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeGetState<
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeGetAudioSession<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jlong {
+    unowned_env
+        .with_env(|_| -> jni::errors::Result<jlong> {
+            Ok(active_playback().map_or(0, |playback| to_jlong(playback.id)))
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeIsAudioActive<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
 ) -> jboolean {
     unowned_env
         .with_env(|_| -> jni::errors::Result<jboolean> {
-            Ok(engine_slot()
-                .lock()
-                .ok()
-                .and_then(|slot| {
-                    slot.as_ref().map(|engine| {
-                        engine.state.audio_active() || engine.state.device.tone_active()
-                    })
-                })
-                .unwrap_or(false))
+            Ok(playback_for(session).is_some_and(|playback| {
+                playback.audio_active.load(Ordering::Acquire) || playback.device.tone_active()
+            }))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -323,10 +316,7 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeWaitForUp
 ) -> jlong {
     unowned_env
         .with_env(|_| -> jni::errors::Result<jlong> {
-            let state = engine_slot()
-                .lock()
-                .ok()
-                .and_then(|slot| slot.as_ref().map(|engine| engine.state.clone()));
+            let state = ACTIVE_STATE.load_full();
             Ok(state.map_or(previous, |state| {
                 to_jlong(state.wait_for_update(u64::try_from(previous).unwrap_or(u64::MAX)))
             }))
@@ -387,9 +377,12 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeTakeVolum
 >(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
 ) -> jint {
     unowned_env
-        .with_env(|_| -> jni::errors::Result<jint> { Ok(take_volume_adjustment()) })
+        .with_env(|_| -> jni::errors::Result<jint> {
+            Ok(playback_for(session).map_or(0, |playback| playback.take_volume_adjustment()))
+        })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
 
@@ -449,12 +442,15 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeGetLastEr
 pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeStopTestTone<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
 ) {
     unowned_env
         .with_env(|_| -> jni::errors::Result<()> {
-            if let Some(state) = ACTIVE_STATE.load_full() {
-                state.device.set_tone(false);
-                state.notify_changed();
+            if let Some(playback) = playback_for(session) {
+                playback.device.set_tone(false);
+                if let Some(state) = ACTIVE_STATE.load().as_ref() {
+                    state.notify_changed();
+                }
             }
             Ok(())
         })
@@ -467,11 +463,12 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeGetPlayba
 >(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
 ) -> jlong {
     unowned_env
         .with_env(|_| -> jni::errors::Result<jlong> {
-            Ok(ACTIVE_STATE.load_full().map_or(0, |state| {
-                jlong::try_from(state.device.playback_request()).unwrap_or(0)
+            Ok(playback_for(session).map_or(0, |playback| {
+                jlong::try_from(playback.device.playback_request()).unwrap_or(0)
             }))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
@@ -481,13 +478,14 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeGetPlayba
 pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReportPlayback<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
     request: jlong,
     playing: jboolean,
 ) {
     unowned_env
         .with_env(|_| -> jni::errors::Result<()> {
-            if let Some(state) = ACTIVE_STATE.load_full() {
-                state
+            if let Some(playback) = playback_for(session) {
+                playback
                     .device
                     .report_playback(u64::try_from(request).unwrap_or(0), playing);
             }
@@ -500,11 +498,12 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReportPla
 pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeTakeDeviceCommand<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
 ) -> jlong {
     unowned_env
         .with_env(|_| -> jni::errors::Result<jlong> {
-            Ok(ACTIVE_STATE.load_full().map_or(0, |state| {
-                jlong::try_from(state.device.take_command()).unwrap_or(0)
+            Ok(playback_for(session).map_or(0, |playback| {
+                jlong::try_from(playback.device.take_command()).unwrap_or(0)
             }))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
@@ -514,6 +513,7 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeTakeDevic
 pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReportDevice<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
     request_id: jlong,
     device_id: JString<'local>,
     name: JString<'local>,
@@ -528,12 +528,9 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReportDev
                 .take(80)
                 .collect();
             let name = name.mutf8_chars(env)?.to_str().chars().take(80).collect();
-            if let Some(state) = ACTIVE_STATE
-                .load_full()
-                .filter(|s| s.state() == ClientState::Connected)
-            {
+            if let Some(playback) = playback_for(session) {
                 let values = u64::try_from(values).unwrap_or(0);
-                state.device.report(DeviceStatus {
+                playback.device.report(DeviceStatus {
                     request_id: u32::try_from(request_id).unwrap_or(0),
                     device_id,
                     name,
@@ -554,6 +551,7 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReportDev
 pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReadPcm<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
+    session: jlong,
     output: JShortArray<'local>,
 ) -> jint {
     unowned_env
@@ -562,7 +560,7 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReadPcm<'
             // thread and never accesses it concurrently. We only fill it from
             // the lock-free PCM ring and make no JNI calls while it is borrowed.
             let mut elements = unsafe { output.get_elements(env, ReleaseMode::CopyBack)? };
-            let samples = jint::try_from(read_pcm(&mut elements)).unwrap_or(jint::MAX);
+            let samples = jint::try_from(read_pcm(session, &mut elements)).unwrap_or(jint::MAX);
             Ok(samples)
         })
         .resolve::<ThrowRuntimeExAndDefault>()

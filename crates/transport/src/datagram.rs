@@ -28,23 +28,30 @@ impl DatagramSender {
             .saturating_sub(audio_stream_protocol::AUDIO_PACKET_HEADER_LEN)
     }
 
-    /// Sends one packet. A full QUIC send buffer is treated as a transient loss,
-    /// not a reason to queue old real-time audio.
     pub fn send(&self, packet: &AudioPacket) -> Result<(), TransportError> {
         let encoded = packet.encode();
         let allowed = self
             .connection
             .max_datagram_size()
             .ok_or(TransportError::DatagramUnsupported)?;
-        if encoded.len() > allowed {
+        let actual = encoded.len();
+        if actual > allowed {
             return Err(TransportError::DatagramTooLarge {
-                actual: encoded.len(),
+                actual,
                 maximum: allowed,
             });
         }
         self.connection
             .send_datagram(encoded)
-            .map_err(|error| TransportError::Quinn(error.to_string()))
+            .map_err(|error| match error {
+                quinn::SendDatagramError::UnsupportedByPeer
+                | quinn::SendDatagramError::Disabled => TransportError::DatagramUnsupported,
+                quinn::SendDatagramError::TooLarge => TransportError::DatagramTooLarge {
+                    actual,
+                    maximum: self.connection.max_datagram_size().unwrap_or_default(),
+                },
+                quinn::SendDatagramError::ConnectionLost(error) => error.into(),
+            })
     }
 }
 

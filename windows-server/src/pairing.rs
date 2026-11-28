@@ -1,21 +1,13 @@
+#[cfg(windows)]
+mod adapters;
+
 use std::{
-    mem::{MaybeUninit, size_of},
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
 };
 
 use audio_stream_transport::encode_pairing_uri;
 use thiserror::Error;
-use windows::Win32::{
-    Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
-    NetworkManagement::{
-        IpHelper::{
-            GAA_FLAG_INCLUDE_GATEWAYS, GetAdaptersAddresses, IF_TYPE_SOFTWARE_LOOPBACK,
-            IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
-        },
-        Ndis::{IfOperStatusUp, TUNNEL_TYPE_NONE},
-    },
-    Networking::WinSock::{AF_INET, SOCKADDR_IN, SOCKET_ADDRESS},
-};
 
 /// Connection data that is safe to put in a pairing QR code.
 #[derive(Clone, Debug)]
@@ -24,9 +16,49 @@ pub(crate) struct PairingInfo {
     pub(crate) uri: String,
 }
 
+pub(crate) struct PairingCandidates {
+    candidates: Vec<PairingInfo>,
+    selected: usize,
+}
+
+impl PairingCandidates {
+    fn new(hosts: Vec<Ipv4Addr>, port: u16, fingerprint: [u8; 32]) -> Result<Self, PairingError> {
+        if hosts.is_empty() {
+            return Err(PairingError::NoCandidate);
+        }
+
+        Ok(Self {
+            candidates: hosts
+                .into_iter()
+                .map(|host| PairingInfo {
+                    endpoint: SocketAddr::from((host, port)),
+                    uri: encode_pairing_uri(host, port, fingerprint),
+                })
+                .collect(),
+            selected: 0,
+        })
+    }
+
+    pub(crate) fn candidates(&self) -> &[PairingInfo] {
+        &self.candidates
+    }
+
+    pub(crate) fn selected(&self) -> &PairingInfo {
+        &self.candidates[self.selected]
+    }
+
+    pub(crate) fn select(&mut self, index: usize) -> Option<&PairingInfo> {
+        if index == self.selected || index >= self.candidates.len() {
+            return None;
+        }
+        self.selected = index;
+        Some(self.selected())
+    }
+}
+
 #[derive(Debug, Error)]
 pub(crate) enum PairingError {
-    #[error("二维码配对仅支持 IPv4，请绑定 IPv4 地址或指定 --pairing-host <IPv4>")]
+    #[error("二维码配对仅支持 IPv4，请使用 IPv4 --bind 地址")]
     Ipv6Bind,
     #[error("{address} 不是可用于二维码配对的局域网 IPv4 地址")]
     UnusableAddress { address: Ipv4Addr },
@@ -35,72 +67,54 @@ pub(crate) enum PairingError {
         pairing_host: Ipv4Addr,
         bind_host: Ipv4Addr,
     },
+    #[cfg(windows)]
     #[error("无法枚举 Windows 网卡（Win32 错误 {status}）")]
     AdapterEnumeration { status: u32 },
     #[error("未找到可用的局域网 IPv4 地址，请指定 --pairing-host <IPv4>")]
     NoCandidate,
-    #[error("存在多个同样适用的局域网 IPv4 地址（{addresses}），请指定 --pairing-host <IPv4>")]
-    AmbiguousCandidates { addresses: String },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct AdapterCandidate {
     address: Ipv4Addr,
-    rank: u8,
+    has_gateway: bool,
 }
 
-/// Resolves the endpoint embedded in the QR code after QUIC has selected its
-/// actual listening port. The advertised host can be overridden for VPN or
-/// multi-adapter machines without changing the listening socket.
-pub(crate) fn resolve_pairing_info(
+/// Resolves QR code candidates after QUIC has selected its actual port.
+#[cfg(windows)]
+pub(crate) fn resolve_pairing_candidates(
     requested_bind: SocketAddr,
-    actual_endpoint: SocketAddr,
+    port: u16,
     pairing_host: Option<Ipv4Addr>,
     fingerprint: [u8; 32],
-) -> Result<PairingInfo, PairingError> {
-    let host = match pairing_host {
-        Some(host) => {
-            validate_pairing_host(host)?;
-            validate_bind_compatibility(requested_bind, host)?;
-            host
-        }
-        None => match requested_bind.ip() {
-            IpAddr::V4(host) if !host.is_unspecified() => {
-                validate_pairing_host(host)?;
-                host
-            }
-            IpAddr::V4(_) => select_automatic_pairing_host()?,
-            IpAddr::V6(_) => return Err(PairingError::Ipv6Bind),
-        },
+) -> Result<PairingCandidates, PairingError> {
+    let hosts = match requested_pairing_host(requested_bind, pairing_host)? {
+        Some(host) => vec![host],
+        None => ordered_pairing_hosts(adapters::enumerate()?),
     };
-    let endpoint = SocketAddr::from((host, actual_endpoint.port()));
-
-    Ok(PairingInfo {
-        endpoint,
-        uri: encode_pairing_uri(host, endpoint.port(), fingerprint),
-    })
+    PairingCandidates::new(hosts, port, fingerprint)
 }
 
-fn validate_bind_compatibility(
+fn requested_pairing_host(
     requested_bind: SocketAddr,
-    pairing_host: Ipv4Addr,
-) -> Result<(), PairingError> {
-    match requested_bind.ip() {
-        IpAddr::V4(bind_host) if bind_host.is_unspecified() || bind_host == pairing_host => Ok(()),
-        IpAddr::V4(bind_host) => Err(PairingError::IncompatibleBind {
-            pairing_host,
+    pairing_host: Option<Ipv4Addr>,
+) -> Result<Option<Ipv4Addr>, PairingError> {
+    let IpAddr::V4(bind_host) = requested_bind.ip() else {
+        return Err(PairingError::Ipv6Bind);
+    };
+    let Some(host) = pairing_host.or_else(|| (!bind_host.is_unspecified()).then_some(bind_host))
+    else {
+        return Ok(None);
+    };
+    if !is_usable_pairing_address(host) {
+        return Err(PairingError::UnusableAddress { address: host });
+    }
+    if !bind_host.is_unspecified() && bind_host != host {
+        return Err(PairingError::IncompatibleBind {
+            pairing_host: host,
             bind_host,
-        }),
-        IpAddr::V6(_) => Err(PairingError::Ipv6Bind),
+        });
     }
-}
-
-fn validate_pairing_host(address: Ipv4Addr) -> Result<(), PairingError> {
-    if is_usable_pairing_address(address) {
-        Ok(())
-    } else {
-        Err(PairingError::UnusableAddress { address })
-    }
+    Ok(Some(host))
 }
 
 fn is_usable_pairing_address(address: Ipv4Addr) -> bool {
@@ -111,151 +125,20 @@ fn is_usable_pairing_address(address: Ipv4Addr) -> bool {
         && !address.is_link_local()
 }
 
-fn select_automatic_pairing_host() -> Result<Ipv4Addr, PairingError> {
-    let mut candidates = enumerate_adapter_candidates()?;
-    candidates.sort_unstable_by_key(|candidate| (candidate.rank, candidate.address));
-    candidates.dedup_by_key(|candidate| candidate.address);
-
-    let Some(best) = candidates.first().copied() else {
-        return Err(PairingError::NoCandidate);
-    };
-    let equally_ranked = candidates
-        .iter()
-        .take_while(|candidate| candidate.rank == best.rank)
-        .copied()
-        .collect::<Vec<_>>();
-
-    if equally_ranked.len() == 1 {
-        return Ok(best.address);
-    }
-
-    Err(PairingError::AmbiguousCandidates {
-        addresses: equally_ranked
-            .iter()
-            .map(|candidate| candidate.address.to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-    })
-}
-
-fn enumerate_adapter_candidates() -> Result<Vec<AdapterCandidate>, PairingError> {
-    let mut buffer_size = 0_u32;
-    let status = unsafe {
-        GetAdaptersAddresses(
-            AF_INET.0 as u32,
-            GAA_FLAG_INCLUDE_GATEWAYS,
-            None,
-            None,
-            &mut buffer_size,
+fn ordered_pairing_hosts(mut candidates: Vec<AdapterCandidate>) -> Vec<Ipv4Addr> {
+    candidates.sort_unstable_by_key(|candidate| {
+        (
+            !candidate.has_gateway,
+            !candidate.address.is_private(),
+            candidate.address,
         )
-    };
-    if status == NO_ERROR.0 {
-        return Ok(Vec::new());
-    }
-    if status != ERROR_BUFFER_OVERFLOW.0 {
-        return Err(PairingError::AdapterEnumeration { status });
-    }
-
-    for _ in 0..3 {
-        let entry_count = (buffer_size as usize).div_ceil(size_of::<IP_ADAPTER_ADDRESSES_LH>());
-        let mut buffer: Vec<MaybeUninit<IP_ADAPTER_ADDRESSES_LH>> =
-            Vec::with_capacity(entry_count.max(1));
-        unsafe { buffer.set_len(entry_count.max(1)) };
-
-        let mut returned_size = buffer_size;
-        let status = unsafe {
-            GetAdaptersAddresses(
-                AF_INET.0 as u32,
-                GAA_FLAG_INCLUDE_GATEWAYS,
-                None,
-                Some(buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
-                &mut returned_size,
-            )
-        };
-        if status == NO_ERROR.0 {
-            return Ok(collect_adapter_candidates(
-                buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-            ));
-        }
-        if status != ERROR_BUFFER_OVERFLOW.0 {
-            return Err(PairingError::AdapterEnumeration { status });
-        }
-        buffer_size = returned_size;
-    }
-
-    Err(PairingError::AdapterEnumeration {
-        status: ERROR_BUFFER_OVERFLOW.0,
-    })
-}
-
-fn collect_adapter_candidates(mut adapter: *mut IP_ADAPTER_ADDRESSES_LH) -> Vec<AdapterCandidate> {
-    let mut candidates = Vec::new();
-
-    while !adapter.is_null() {
-        let adapter_ref = unsafe { &*adapter };
-        let is_eligible = adapter_ref.OperStatus == IfOperStatusUp
-            && adapter_ref.IfType != IF_TYPE_SOFTWARE_LOOPBACK
-            && adapter_ref.IfType != IF_TYPE_TUNNEL
-            && adapter_ref.TunnelType == TUNNEL_TYPE_NONE;
-        if is_eligible {
-            let rank = match (
-                !adapter_ref.FirstGatewayAddress.is_null(),
-                adapter_has_private_ipv4(adapter_ref.FirstUnicastAddress),
-            ) {
-                (true, true) => 0,
-                (true, false) => 1,
-                (false, true) => 2,
-                (false, false) => 3,
-            };
-            let mut unicast = adapter_ref.FirstUnicastAddress;
-            while !unicast.is_null() {
-                let unicast_ref = unsafe { &*unicast };
-                if let Some(address) = ipv4_from_socket_address(&unicast_ref.Address)
-                    && is_usable_pairing_address(address)
-                {
-                    candidates.push(AdapterCandidate { address, rank });
-                }
-                unicast = unicast_ref.Next;
-            }
-        }
-        adapter = adapter_ref.Next;
-    }
-
+    });
+    let mut seen = HashSet::new();
     candidates
-}
-
-fn adapter_has_private_ipv4(
-    mut unicast: *mut windows::Win32::NetworkManagement::IpHelper::IP_ADAPTER_UNICAST_ADDRESS_LH,
-) -> bool {
-    while !unicast.is_null() {
-        let unicast_ref = unsafe { &*unicast };
-        if let Some(address) = ipv4_from_socket_address(&unicast_ref.Address)
-            && address.is_private()
-            && is_usable_pairing_address(address)
-        {
-            return true;
-        }
-        unicast = unicast_ref.Next;
-    }
-    false
-}
-
-fn ipv4_from_socket_address(address: &SOCKET_ADDRESS) -> Option<Ipv4Addr> {
-    if address.lpSockaddr.is_null() || address.iSockaddrLength < size_of::<SOCKADDR_IN>() as i32 {
-        return None;
-    }
-
-    let sockaddr = unsafe { &*address.lpSockaddr.cast::<SOCKADDR_IN>() };
-    if sockaddr.sin_family != AF_INET {
-        return None;
-    }
-    let octets = unsafe { sockaddr.sin_addr.S_un.S_un_b };
-    Some(Ipv4Addr::new(
-        octets.s_b1,
-        octets.s_b2,
-        octets.s_b3,
-        octets.s_b4,
-    ))
+        .into_iter()
+        .map(|candidate| candidate.address)
+        .filter(|&address| is_usable_pairing_address(address) && seen.insert(address))
+        .collect()
 }
 
 #[cfg(test)]
@@ -278,8 +161,87 @@ mod tests {
 
     #[test]
     fn pairing_host_must_match_a_specific_bind() {
-        let bind = SocketAddr::from(([192, 168, 1, 42], 48_400));
-        assert!(validate_bind_compatibility(bind, Ipv4Addr::new(192, 168, 1, 42)).is_ok());
-        assert!(validate_bind_compatibility(bind, Ipv4Addr::new(192, 168, 1, 43)).is_err());
+        let host = Ipv4Addr::new(192, 168, 1, 42);
+        let bind = SocketAddr::from((host, 48_400));
+        assert_eq!(requested_pairing_host(bind, None).unwrap(), Some(host));
+        assert_eq!(
+            requested_pairing_host(bind, Some(host)).unwrap(),
+            Some(host)
+        );
+        assert!(matches!(
+            requested_pairing_host(bind, Some(Ipv4Addr::new(192, 168, 1, 43))),
+            Err(PairingError::IncompatibleBind { .. })
+        ));
+    }
+
+    #[test]
+    fn wildcard_bind_uses_an_explicit_override_instead_of_automatic_discovery() {
+        let bind = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 48_400));
+        let host = Ipv4Addr::new(192, 168, 1, 42);
+        assert_eq!(requested_pairing_host(bind, None).unwrap(), None);
+        assert_eq!(
+            requested_pairing_host(bind, Some(host)).unwrap(),
+            Some(host)
+        );
+    }
+
+    #[test]
+    fn automatic_pairing_orders_all_distinct_usable_hosts() {
+        let wifi = Ipv4Addr::new(192, 168, 1, 42);
+        let ethernet = Ipv4Addr::new(10, 0, 0, 2);
+        let public = Ipv4Addr::new(203, 0, 113, 42);
+        let direct = Ipv4Addr::new(172, 16, 0, 3);
+        let candidates = [
+            (wifi, false),
+            (direct, false),
+            (wifi, true),
+            (public, true),
+            (ethernet, true),
+            (Ipv4Addr::LOCALHOST, true),
+        ]
+        .into_iter()
+        .map(|(address, has_gateway)| AdapterCandidate {
+            address,
+            has_gateway,
+        })
+        .collect();
+        let pairing =
+            PairingCandidates::new(ordered_pairing_hosts(candidates), 48_401, [0; 32]).unwrap();
+        let endpoints: Vec<_> = pairing.candidates().iter().map(|p| p.endpoint).collect();
+        assert_eq!(
+            endpoints,
+            [ethernet, wifi, public, direct].map(|ip| SocketAddr::from((ip, 48_401)))
+        );
+        assert_eq!(pairing.selected().endpoint, endpoints[0]);
+    }
+
+    #[test]
+    fn selecting_a_candidate_switches_both_endpoint_and_pairing_uri() {
+        let first = Ipv4Addr::new(10, 0, 0, 2);
+        let second = Ipv4Addr::new(192, 168, 1, 42);
+        let port = 48_401;
+        let fingerprint = [0xAB; 32];
+        let mut pairing = PairingCandidates::new(vec![first, second], port, fingerprint).unwrap();
+
+        pairing.select(1).unwrap();
+        assert_eq!(
+            pairing.selected().endpoint,
+            SocketAddr::from((second, port))
+        );
+        assert_eq!(
+            pairing.selected().uri,
+            encode_pairing_uri(second, port, fingerprint)
+        );
+        assert!(pairing.select(2).is_none());
+        assert_eq!(
+            pairing.selected().endpoint,
+            SocketAddr::from((second, port))
+        );
+
+        pairing.select(0).unwrap();
+        assert_eq!(
+            pairing.selected().uri,
+            encode_pairing_uri(first, port, fingerprint)
+        );
     }
 }

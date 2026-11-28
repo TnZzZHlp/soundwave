@@ -1,16 +1,17 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{future::pending, net::SocketAddr, sync::Arc, time::Duration};
 
 use audio_stream_protocol::{ControlMessage, PROTOCOL_VERSION, StreamInfo};
 use audio_stream_transport::{
-    ControlReader, ControlWriter, DatagramReceiver, make_pinned_client_config,
+    CONTROL_TIMEOUT, ControlReader, ControlWriter, DatagramReceiver, make_pinned_client_config,
 };
 use quinn::{Connection, Endpoint, VarInt};
+use tokio::time::{Instant, timeout};
 
 use crate::{
     error::ClientError,
+    media_state::{MediaState, PacketAction},
     receiver::ReceiverPipeline,
-    ring_buffer::PcmRingBuffer,
-    state::{ClientState, SharedState},
+    state::{ClientState, PlaybackSession, SharedState},
 };
 
 /// Delay before the first reconnection attempt after a session ends.
@@ -23,13 +24,19 @@ const RETRY_MAX_DELAY: Duration = Duration::from_secs(10);
 pub async fn run_session(
     address: SocketAddr,
     fingerprint: [u8; 32],
-    ring: Arc<PcmRingBuffer>,
+    reconnect_token: [u8; 16],
     state: Arc<SharedState>,
 ) {
     let mut retry_attempt = 0_u32;
-    loop {
-        let result = run_session_inner(address, fingerprint, ring.clone(), state.clone()).await;
-        ring.clear();
+    for attempt in 0..=u64::MAX {
+        let hello = ControlMessage::ReceiverSession {
+            reconnect_token,
+            attempt,
+        };
+        let result = run_session_inner(address, fingerprint, &hello, state.clone()).await;
+        if state.state() == ClientState::Connected {
+            retry_attempt = 0;
+        }
         // A session that ended cleanly means the server was reachable moments
         // ago; restart the backoff so a briefly offline server is caught fast.
         match result {
@@ -59,7 +66,7 @@ fn retry_delay(attempt: u32) -> Duration {
 async fn run_session_inner(
     address: SocketAddr,
     fingerprint: [u8; 32],
-    ring: Arc<PcmRingBuffer>,
+    hello: &ControlMessage,
     state: Arc<SharedState>,
 ) -> Result<(), ClientError> {
     let mut endpoint = Endpoint::client(SocketAddr::from(([0, 0, 0, 0], 0)))?;
@@ -69,11 +76,12 @@ async fn run_session_inner(
         .map_err(|error| {
             ClientError::Runtime(format!("could not start QUIC connection: {error}"))
         })?;
-    let connection = connecting
+    let connection = timeout(CONTROL_TIMEOUT, connecting)
         .await
+        .map_err(|_| audio_stream_transport::TransportError::ControlTimeout)?
         .map_err(|error| ClientError::Runtime(error.to_string()))?;
 
-    let result = connected_loop(&connection, ring, state).await;
+    let result = connected_loop(&connection, hello, state).await;
     connection.close(VarInt::from_u32(0), b"android disconnected");
     endpoint.close(VarInt::from_u32(0), b"android disconnected");
     result
@@ -81,9 +89,124 @@ async fn run_session_inner(
 
 async fn connected_loop(
     connection: &Connection,
-    ring: Arc<PcmRingBuffer>,
+    hello: &ControlMessage,
     state: Arc<SharedState>,
 ) -> Result<(), ClientError> {
+    let (mut writer, mut reader, stream) = timeout(CONTROL_TIMEOUT, handshake(connection, hello))
+        .await
+        .map_err(|_| audio_stream_transport::TransportError::ControlTimeout)??;
+    let playback = Arc::new(PlaybackSession::new());
+    let mut pipeline = ReceiverPipeline::new(stream, playback.ring.clone(), state.clone())?;
+    let datagrams = DatagramReceiver::new(connection.clone())?;
+    let mut media = MediaState::new(Instant::now());
+    let mut control_deadline = Instant::now() + CONTROL_TIMEOUT;
+    state.begin_playback(playback.clone());
+
+    let mut device_tick = tokio::time::interval(Duration::from_millis(250));
+    device_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tone_was_active = false;
+    loop {
+        tokio::select! {
+            _ = device_tick.tick() => {
+                let active = playback.device.tone_active();
+                if active != tone_was_active {
+                    tone_was_active = active;
+                    state.notify_changed();
+                }
+            }
+            () = playback.device.report_ready.notified() => {
+                while let Some(report) = playback.device.take_report() {
+                    writer.send(&report).await?;
+                }
+            }
+            _ = connection.closed() => return Ok(()),
+            () = wait_until(Some(control_deadline)) => {
+                return Err(audio_stream_transport::TransportError::ControlTimeout.into());
+            }
+            () = wait_until(media.media_deadline) => {
+                return Err(ClientError::Runtime("audio datagrams stopped arriving".into()));
+            }
+            () = wait_until(media.idle_deadline) => {
+                media.idle_deadline = None;
+                playback.ring.clear();
+                state.set_audio_active(&playback, false);
+            }
+            packet = datagrams.receive() => {
+                let packet = packet?;
+                if !pipeline.accepts(&packet) {
+                    continue;
+                }
+                match media.packet(packet.sequence, Instant::now()) {
+                    PacketAction::Ignore => continue,
+                    PacketAction::Play => {}
+                    PacketAction::Resume(boundary) => pipeline.resume(boundary),
+                }
+                state.set_rtt_ms(
+                    u64::try_from(connection.rtt().as_millis()).unwrap_or(u64::MAX),
+                );
+                pipeline.handle_packet(packet);
+                if !media.has_idle_boundary() {
+                    state.set_audio_active(&playback, true);
+                }
+            }
+            message = reader.receive() => {
+                control_deadline = Instant::now() + CONTROL_TIMEOUT;
+                match message? {
+                    ControlMessage::Stop => return Ok(()),
+                    ControlMessage::AudioIdle { next_sequence } => media.idle(next_sequence, Instant::now()),
+                    ControlMessage::AudioResumed { next_sequence } => media.resumed(next_sequence, Instant::now()),
+                    ControlMessage::QueryDevice { request_id } => {
+                        if !playback.device.enqueue(request_id, None) {
+                            return Err(ClientError::Runtime("device command queue full".to_owned()));
+                        }
+                        state.notify_changed();
+                    }
+                    ControlMessage::SetVolume { request_id, index, purpose } => {
+                        use audio_stream_protocol::VolumePurpose;
+                        let operation = match purpose { VolumePurpose::User => 2, VolumePurpose::Calibration => 6, VolumePurpose::RestoreSpeaker => 7 };
+                        let queued = playback.device.enqueue_operation(request_id, operation, index);
+                        if !queued {
+                            return Err(ClientError::Runtime("device command queue full".to_owned()));
+                        }
+                        state.notify_changed();
+                    }
+                    ControlMessage::CalibrationSession { request_id, action } => {
+                        use audio_stream_protocol::CalibrationAction;
+                        let (operation, value) = match action { CalibrationAction::Begin => (3, 0), CalibrationAction::Cancel => (4, 0), CalibrationAction::Commit { index } => (5, index) };
+                        if action != CalibrationAction::Begin { playback.device.set_tone(false); }
+                        if !playback.device.enqueue_operation(request_id, operation, value) {
+                            return Err(ClientError::Runtime("device command queue full".into()));
+                        }
+                        state.notify_changed();
+                    }
+                    ControlMessage::CalibrationTone { request_id, enabled } => {
+                        playback.ring.clear();
+                        playback.device.request_tone(request_id, enabled);
+                        state.notify_changed();
+                    }
+                    ControlMessage::AdjustVolume { steps } => {
+                        playback.add_volume_adjustment(steps);
+                        state.notify_changed();
+                    }
+                    unexpected => return Err(ClientError::Runtime(format!("unexpected control message: {unexpected:?}"))),
+                }
+            }
+        }
+    }
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        pending().await
+    }
+}
+
+async fn handshake(
+    connection: &Connection,
+    hello: &ControlMessage,
+) -> Result<(ControlWriter, ControlReader, StreamInfo), ClientError> {
     let (send, recv) = connection
         .open_bi()
         .await
@@ -95,112 +218,11 @@ async fn connected_loop(
             protocol_version: PROTOCOL_VERSION,
         })
         .await?;
-
     expect_hello(&mut reader).await?;
+    writer.send(hello).await?;
     let stream = expect_stream_info(&mut reader).await?;
     expect_start(&mut reader).await?;
-
-    let mut pipeline = ReceiverPipeline::new(stream, ring.clone(), state.clone())?;
-    let mut newest_sequence = None;
-    let mut idle_boundary = None;
-    let mut idle_deadline = None;
-    let datagrams = DatagramReceiver::new(connection.clone())?;
-    state.set(ClientState::Connected);
-
-    let mut device_tick = tokio::time::interval(Duration::from_millis(250));
-    let mut tone_was_active = false;
-    loop {
-        tokio::select! {
-            _ = device_tick.tick() => {
-                let active = state.device.tone_active();
-                if active != tone_was_active {
-                    tone_was_active = active;
-                    state.notify_changed();
-                }
-            }
-            () = state.device.report_ready.notified() => {
-                while let Some(report) = state.device.take_report() {
-                    writer.send(&report).await?;
-                }
-            }
-            _ = connection.closed() => return Ok(()),
-            _ = tokio::time::sleep_until(idle_deadline.unwrap_or_else(tokio::time::Instant::now)), if idle_deadline.is_some() => {
-                idle_deadline = None;
-                state.set_audio_active(false);
-            }
-            packet = datagrams.receive() => {
-                let packet = packet?;
-                if let Some(boundary) = idle_boundary {
-                    if !sequence_before(packet.sequence, boundary) {
-                        pipeline.resume(boundary);
-                        idle_boundary = None;
-                        idle_deadline = None;
-                    }
-                }
-                let sequence = packet.sequence;
-                state.set_rtt_ms(
-                    u64::try_from(connection.rtt().as_millis()).unwrap_or(u64::MAX),
-                );
-                if pipeline.handle_packet(packet) {
-                    if newest_sequence.is_none_or(|newest| !sequence_before(sequence, newest)) {
-                        newest_sequence = Some(sequence);
-                    }
-                    if idle_boundary.is_none() {
-                        state.set_audio_active(true);
-                    }
-                }
-            }
-            message = reader.receive() => {
-                match message? {
-                    ControlMessage::Stop => return Ok(()),
-                    ControlMessage::AudioIdle { next_sequence } => {
-                        if newest_sequence.is_none_or(|newest| sequence_before(newest, next_sequence)) {
-                            idle_boundary = Some(next_sequence);
-                            idle_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(150));
-                        }
-                    }
-                    ControlMessage::QueryDevice { request_id } => {
-                        if !state.device.enqueue(request_id, None) {
-                            return Err(ClientError::Runtime("device command queue full".to_owned()));
-                        }
-                        state.notify_changed();
-                    }
-                    ControlMessage::SetVolume { request_id, index, purpose } => {
-                        use audio_stream_protocol::VolumePurpose;
-                        let operation = match purpose { VolumePurpose::User => 2, VolumePurpose::Calibration => 6, VolumePurpose::RestoreSpeaker => 7 };
-                        let queued = state.device.enqueue_operation(request_id, operation, index);
-                        if !queued {
-                            return Err(ClientError::Runtime("device command queue full".to_owned()));
-                        }
-                        state.notify_changed();
-                    }
-                    ControlMessage::CalibrationSession { request_id, action } => {
-                        use audio_stream_protocol::CalibrationAction;
-                        let (operation, value) = match action { CalibrationAction::Begin => (3, 0), CalibrationAction::Cancel => (4, 0), CalibrationAction::Commit { index } => (5, index) };
-                        if action != CalibrationAction::Begin { state.device.set_tone(false); }
-                        if !state.device.enqueue_operation(request_id, operation, value) {
-                            return Err(ClientError::Runtime("device command queue full".into()));
-                        }
-                        state.notify_changed();
-                    }
-                    ControlMessage::CalibrationTone { request_id, enabled } => {
-                        ring.clear();
-                        state.device.request_tone(request_id, enabled);
-                        state.notify_changed();
-                    }
-                    ControlMessage::AdjustVolume { steps } => {
-                        state.add_volume_adjustment(steps);
-                    }
-                    unexpected => return Err(ClientError::Runtime(format!("unexpected control message: {unexpected:?}"))),
-                }
-            }
-        }
-    }
-}
-
-fn sequence_before(sequence: u32, reference: u32) -> bool {
-    let distance = sequence.wrapping_sub(reference);
-    distance != 0 && distance >= (1_u32 << 31)
+    Ok((writer, reader, stream))
 }
 
 async fn expect_hello(reader: &mut ControlReader) -> Result<(), ClientError> {
@@ -237,14 +259,13 @@ async fn expect_start(reader: &mut ControlReader) -> Result<(), ClientError> {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Instant};
+    use std::sync::atomic::Ordering;
 
     use audio_stream_protocol::{SampleFormat, StreamInfo};
     use audio_stream_transport::{DatagramSender, make_server_config};
     use quinn::Endpoint;
 
     use super::*;
-    use crate::ring_buffer::PCM_RING_CAPACITY_SAMPLES;
 
     #[test]
     fn retry_delay_backs_off_and_caps_at_max() {
@@ -261,12 +282,11 @@ mod tests {
     async fn idle_connection_resumes_reordered_audio_without_losing_first_packet() {
         let (config, identity) = make_server_config().unwrap();
         let server = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
-        let ring = Arc::new(PcmRingBuffer::new(PCM_RING_CAPACITY_SAMPLES));
         let state = Arc::new(SharedState::default());
         let client = tokio::spawn(run_session(
             server.local_addr().unwrap(),
             identity.sha256_fingerprint,
-            ring.clone(),
+            [7; 16],
             state.clone(),
         ));
         let connection = server.accept().await.unwrap().await.unwrap();
@@ -293,6 +313,13 @@ mod tests {
         ] {
             writer.send(&message).await.unwrap();
         }
+        assert_eq!(
+            reader.receive().await.unwrap(),
+            ControlMessage::ReceiverSession {
+                reconnect_token: [7; 16],
+                attempt: 0
+            }
+        );
         let sender = DatagramSender::new(connection.clone()).unwrap();
         for sequence in 0..6 {
             sender
@@ -310,13 +337,15 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(state.audio_active());
+        let playback = state.playback.load_full().unwrap();
+        let ring = &playback.ring;
+        assert!(playback.audio_active.load(Ordering::Acquire));
         writer
             .send(&ControlMessage::AudioIdle { next_sequence: 6 })
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
-            while state.audio_active() {
+            while playback.audio_active.load(Ordering::Acquire) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -324,6 +353,10 @@ mod tests {
         .unwrap();
         assert_eq!(state.state(), ClientState::Connected);
 
+        writer
+            .send(&ControlMessage::AudioResumed { next_sequence: 6 })
+            .await
+            .unwrap();
         for sequence in [5, 7, 6, 8, 9] {
             let payload: Vec<u8> = std::iter::repeat_n((sequence as i16 + 1).to_le_bytes(), 480)
                 .flatten()
@@ -337,7 +370,9 @@ mod tests {
                 .unwrap();
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !state.audio_active() || ring.available_samples() != 1_920 {
+            while !playback.audio_active.load(Ordering::Acquire)
+                || ring.available_samples() != 1_920
+            {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -352,201 +387,226 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(state.audio_active());
+        assert!(playback.audio_active.load(Ordering::Acquire));
         assert_eq!(state.lost_packets(), 0);
         client.abort();
         assert!(client.await.unwrap_err().is_cancelled());
     }
 
     #[tokio::test]
-    async fn native_client_receives_audio_and_retries_after_remote_close() {
+    async fn automatic_retry_plays_sequence_zero_after_server_restart() {
         let (server_config, identity) = make_server_config().unwrap();
-        let server = Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server =
+            Endpoint::server(server_config.clone(), "127.0.0.1:0".parse().unwrap()).unwrap();
         let server_address = server.local_addr().unwrap();
         let (close_server, wait_for_close) = tokio::sync::oneshot::channel();
-        let (second_connection_seen, second_connection_observed) = tokio::sync::oneshot::channel();
+        let (finish, wait_for_finish) = tokio::sync::oneshot::channel();
+        let token = [8; 16];
 
         let server_task = tokio::spawn(async move {
-            let incoming = server.accept().await.unwrap();
-            let connection = incoming.await.unwrap();
-            let (send, recv) = connection.accept_bi().await.unwrap();
-            let mut reader = ControlReader::new(recv);
-            let mut writer = ControlWriter::new(send);
-            assert_eq!(
-                reader.receive().await.unwrap(),
-                ControlMessage::Hello {
-                    protocol_version: PROTOCOL_VERSION
-                }
-            );
-            writer
-                .send(&ControlMessage::Hello {
-                    protocol_version: PROTOCOL_VERSION,
-                })
-                .await
-                .unwrap();
-            writer
-                .send(&ControlMessage::StreamInfo(StreamInfo {
-                    sample_rate: 48_000,
-                    channels: 2,
-                    sample_format: SampleFormat::I16Le,
-                    frame_duration_ms: 5,
-                }))
-                .await
-                .unwrap();
-            writer.send(&ControlMessage::Start).await.unwrap();
-            writer
-                .send(&ControlMessage::AdjustVolume { steps: 1 })
-                .await
-                .unwrap();
-
-            writer
-                .send(&ControlMessage::SetVolume {
-                    request_id: 56,
-                    index: 4,
-                    purpose: audio_stream_protocol::VolumePurpose::User,
-                })
-                .await
-                .unwrap();
-            let report = tokio::time::timeout(Duration::from_secs(2), reader.receive())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                matches!(report, ControlMessage::DeviceStatus(status) if status.request_id == 56 && status.volume == 4)
-            );
-            for (request_id, enabled) in [(57, true), (58, false)] {
-                writer
-                    .send(&ControlMessage::CalibrationTone {
-                        request_id,
-                        enabled,
-                    })
-                    .await
-                    .unwrap();
-                let report = tokio::time::timeout(Duration::from_secs(2), reader.receive())
+            let mut server = server;
+            let mut close = Some(wait_for_close);
+            let mut restarted = None;
+            for attempt in 0..2 {
+                let incoming = timeout(Duration::from_secs(3), server.accept())
                     .await
                     .unwrap()
                     .unwrap();
+                if let Some(at) = restarted {
+                    assert!(Instant::now() - at >= RETRY_INITIAL_DELAY);
+                }
+                let connection = incoming.await.unwrap();
+                let (send, recv) = connection.accept_bi().await.unwrap();
+                let mut reader = ControlReader::new(recv);
+                let mut writer = ControlWriter::new(send);
+                let hello = ControlMessage::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                };
+                assert_eq!(reader.receive().await.unwrap(), hello);
+                writer.send(&hello).await.unwrap();
                 assert_eq!(
-                    report,
-                    ControlMessage::ToneState {
-                        request_id,
-                        playing: enabled,
-                        failed: false
+                    reader.receive().await.unwrap(),
+                    ControlMessage::ReceiverSession {
+                        reconnect_token: token,
+                        attempt
                     }
                 );
-            }
-
-            let sender = DatagramSender::new(connection.clone()).unwrap();
-            let payload = vec![0_u8; 960];
-            for sequence in 0..20 {
-                sender
-                    .send(&audio_stream_protocol::AudioPacket::new(
-                        sequence,
-                        u64::from(sequence) * 240,
-                        payload.clone(),
-                    ))
+                writer
+                    .send(&ControlMessage::StreamInfo(StreamInfo {
+                        sample_rate: 48_000,
+                        channels: 2,
+                        sample_format: SampleFormat::I16Le,
+                        frame_duration_ms: 5,
+                    }))
+                    .await
                     .unwrap();
-                tokio::task::yield_now().await;
-            }
-            wait_for_close.await.unwrap();
-            let close_at = Instant::now();
-            connection.close(VarInt::from_u32(0), b"test server stopped");
-            connection.closed().await;
+                writer.send(&ControlMessage::Start).await.unwrap();
+                if attempt == 0 {
+                    writer
+                        .send(&ControlMessage::AdjustVolume { steps: 1 })
+                        .await
+                        .unwrap();
 
-            let incoming = tokio::time::timeout(Duration::from_secs(3), server.accept())
-                .await
-                .expect("server should accept a retrying client")
-                .expect("server endpoint should remain open");
-            let second_connection = incoming
-                .await
-                .expect("server should establish the retrying connection");
-            second_connection_seen
-                .send(close_at.elapsed())
-                .expect("test should still await the retrying connection");
-            second_connection.close(VarInt::from_u32(0), b"test server stopped");
-            second_connection.closed().await;
+                    writer
+                        .send(&ControlMessage::SetVolume {
+                            request_id: 56,
+                            index: 4,
+                            purpose: audio_stream_protocol::VolumePurpose::User,
+                        })
+                        .await
+                        .unwrap();
+                    let report = tokio::time::timeout(Duration::from_secs(2), reader.receive())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        matches!(report, ControlMessage::DeviceStatus(status) if status.request_id == 56 && status.volume == 4)
+                    );
+                    for (request_id, enabled) in [(57, true), (58, false)] {
+                        writer
+                            .send(&ControlMessage::CalibrationTone {
+                                request_id,
+                                enabled,
+                            })
+                            .await
+                            .unwrap();
+                        let report = tokio::time::timeout(Duration::from_secs(2), reader.receive())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            report,
+                            ControlMessage::ToneState {
+                                request_id,
+                                playing: enabled,
+                                failed: false
+                            }
+                        );
+                    }
+                }
+                let sender = DatagramSender::new(connection.clone()).unwrap();
+                let (first, value) = if attempt == 0 {
+                    (1_000_000_u32, 11_i16)
+                } else {
+                    (0, 42)
+                };
+                for sequence in first..first + 6 {
+                    let sample = if sequence == first { value } else { value - 1 };
+                    let payload = sample.to_le_bytes().repeat(480);
+                    sender
+                        .send(&audio_stream_protocol::AudioPacket::new(
+                            sequence,
+                            u64::from(sequence) * 240,
+                            payload,
+                        ))
+                        .unwrap();
+                }
+                if attempt == 1 {
+                    wait_for_finish.await.unwrap();
+                    return;
+                }
+                if let Some(close) = close.take() {
+                    close.await.unwrap();
+                    restarted = Some(Instant::now());
+                    server.close(VarInt::from_u32(0), b"test server stopped");
+                    drop((writer, reader, sender, connection));
+                    server.wait_idle().await;
+                    drop(server);
+                    server = timeout(Duration::from_secs(2), async {
+                        loop {
+                            match Endpoint::server(server_config.clone(), server_address) {
+                                Ok(endpoint) => break endpoint,
+                                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Err(error) => panic!("could not restart test endpoint: {error}"),
+                            }
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+            }
         });
 
-        let ring = Arc::new(PcmRingBuffer::new(PCM_RING_CAPACITY_SAMPLES));
         let state = Arc::new(SharedState::default());
         state.begin_connecting();
         let client_task = tokio::spawn(run_session(
             server_address,
             identity.sha256_fingerprint,
-            ring.clone(),
+            token,
             state.clone(),
         ));
 
-        let volume_adjustment = tokio::time::timeout(Duration::from_secs(2), async {
+        let (old, volume_adjustment) = timeout(Duration::from_secs(2), async {
             let mut volume_adjustment = 0;
             loop {
-                volume_adjustment += state.take_volume_adjustment();
-                let command = state.device.take_command();
-                if command != 0 {
-                    assert_eq!(command >> 24, 56);
-                    assert_eq!(command & 0xffff, 4);
-                    state.device.report(audio_stream_protocol::DeviceStatus {
-                        request_id: 56,
-                        device_id: "test-device".into(),
-                        name: "Test phone".into(),
-                        volume: 4,
-                        minimum: 0,
-                        maximum: 15,
-                        fixed: false,
-                        speaker: true,
-                        failed: false,
-                    });
-                }
-                let playback = state.device.playback_request();
-                state
-                    .device
-                    .report_playback(playback, state.device.tone_active());
-                if state.received_packets() >= 12
-                    && ring.available_samples() >= PCM_RING_CAPACITY_SAMPLES
-                    && volume_adjustment != 0
-                {
-                    break volume_adjustment;
+                if let Some(playback) = state.playback.load_full() {
+                    volume_adjustment += playback.take_volume_adjustment();
+                    let command = playback.device.take_command();
+                    if command != 0 {
+                        assert_eq!(command >> 24, 56);
+                        assert_eq!(command & 0xffff, 4);
+                        playback.device.report(audio_stream_protocol::DeviceStatus {
+                            request_id: 56,
+                            device_id: "test-device".into(),
+                            name: "Test phone".into(),
+                            volume: 4,
+                            minimum: 0,
+                            maximum: 15,
+                            fixed: false,
+                            speaker: true,
+                            failed: false,
+                        });
+                    }
+                    let request = playback.device.playback_request();
+                    playback
+                        .device
+                        .report_playback(request, playback.device.tone_active());
+                    if playback.ring.available_samples() >= 1_920 {
+                        break (playback, volume_adjustment);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("client should receive test datagrams and volume adjustment");
-        assert_eq!(state.state(), ClientState::Connected);
-        assert_eq!(state.jitter_buffer_ms(), 20);
+        .unwrap();
         assert_eq!(volume_adjustment, 1);
-        assert!(ring.available_samples() >= PCM_RING_CAPACITY_SAMPLES);
-
+        assert!(old.device.enqueue(77, Some(9)));
+        old.add_volume_adjustment(-5);
         close_server.send(()).unwrap();
-        let state_after_close = tokio::time::timeout(Duration::from_millis(500), async {
+        timeout(Duration::from_millis(500), async {
+            while state.playback.load().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("old playback must be withdrawn during backoff");
+
+        let new = timeout(Duration::from_secs(3), async {
             loop {
-                let state = state.state();
-                if state != ClientState::Connected {
-                    break state;
+                if let Some(playback) = state.playback.load_full()
+                    && playback.ring.available_samples() >= 1_920
+                {
+                    break playback;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .expect("client should leave connected state after server closes");
-        assert!(matches!(
-            state_after_close,
-            ClientState::Connecting | ClientState::Error
-        ));
-        let second_connection_elapsed = tokio::time::timeout(
-            RETRY_INITIAL_DELAY + Duration::from_secs(2),
-            second_connection_observed,
-        )
-        .await
-        .expect("client should retry after the documented backoff")
-        .expect("server should observe the retrying connection");
-        assert!(
-            second_connection_elapsed >= RETRY_INITIAL_DELAY,
-            "retrying connection started after {second_connection_elapsed:?}, before the documented backoff"
-        );
-
+        .expect("restarted server must deliver playable PCM without a new client");
+        assert_ne!(new.id, old.id);
+        assert_eq!(new.device.take_command(), 0);
+        assert_eq!(new.device.playback_request(), 0);
+        assert_eq!(new.take_volume_adjustment(), 0);
+        assert_eq!(state.jitter_buffer_ms(), 20);
+        let mut pcm = [0; 480];
+        assert_eq!(new.ring.read_into(&mut pcm), 480);
+        assert_eq!(pcm, [42; 480]);
+        finish.send(()).unwrap();
+        server_task.await.unwrap();
         client_task.abort();
         assert!(client_task.await.unwrap_err().is_cancelled());
-        server_task.await.unwrap();
     }
 }

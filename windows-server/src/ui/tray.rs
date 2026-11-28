@@ -23,15 +23,16 @@ use windows::{
 };
 
 use super::model::{Command, Page};
-use crate::{application::registry::ReceiverRegistry, audio::transmission::AudioTransmissionGate};
+use crate::audio::transmission::AudioTransmissionGate;
 
 const CALLBACK: u32 = WM_APP + 1;
+const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
 struct State {
     sender: SyncSender<Command>,
     transmission: AudioTransmissionGate,
-    registry: ReceiverRegistry,
     taskbar_created: u32,
+    version_4: bool,
 }
 
 thread_local! {
@@ -43,11 +44,7 @@ pub(super) struct Tray {
 }
 
 impl Tray {
-    pub fn new(
-        sender: SyncSender<Command>,
-        transmission: AudioTransmissionGate,
-        registry: ReceiverRegistry,
-    ) -> Result<Self> {
+    pub fn new(sender: SyncSender<Command>, transmission: AudioTransmissionGate) -> Result<Self> {
         let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
@@ -78,16 +75,12 @@ impl Tray {
             *state.borrow_mut() = Some(State {
                 sender,
                 transmission,
-                registry,
                 taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+                version_4: false,
             })
         });
-        tray.add_icon()?;
+        add_icon(hwnd)?;
         Ok(tray)
-    }
-
-    fn add_icon(&self) -> Result<()> {
-        add_icon(self.hwnd)
     }
 }
 
@@ -101,7 +94,11 @@ fn add_icon(hwnd: HWND) -> Result<()> {
         hIcon: unsafe { LoadIconW(None, IDI_APPLICATION) }?,
         ..Default::default()
     };
-    for (slot, unit) in data.szTip.iter_mut().zip("Soundwave 服务端".encode_utf16()) {
+    for (slot, unit) in data
+        .szTip
+        .iter_mut()
+        .zip("Soundwave 服务端：单击启用或暂停音频".encode_utf16())
+    {
         *slot = unit;
     }
     anyhow::ensure!(
@@ -109,7 +106,12 @@ fn add_icon(hwnd: HWND) -> Result<()> {
         "无法添加托盘图标"
     );
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    let _ = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) };
+    let version_4 = unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) }.as_bool();
+    STATE.with(|state| {
+        if let Some(state) = state.borrow_mut().as_mut() {
+            state.version_4 = version_4;
+        }
+    });
     Ok(())
 }
 
@@ -137,47 +139,38 @@ fn send(command: Command) {
     });
 }
 
-fn menu(hwnd: HWND) -> Result<()> {
-    let (enabled, single) = STATE.with(|s| {
-        s.borrow().as_ref().map_or((false, false), |s| {
-            (
-                s.transmission.is_enabled(),
-                s.registry.snapshots().len() == 1,
-            )
-        })
+fn menu(hwnd: HWND, anchor: Option<POINT>) -> Result<()> {
+    let enabled = STATE.with(|state| {
+        state
+            .borrow()
+            .as_ref()
+            .is_some_and(|state| state.transmission.is_enabled())
     });
-    let step_label = if single {
-        "设备音量"
+    let point = if let Some(anchor) = anchor {
+        anchor
     } else {
-        "主设备音量"
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }?;
+        point
     };
-    let raise = format!("调高{step_label}");
-    let lower = format!("调低{step_label}");
+    let toggle_label = if enabled {
+        "暂停音频"
+    } else {
+        "启用音频"
+    };
     let menu = unsafe { CreatePopupMenu() }?;
     let result = (|| -> Result<()> {
         for (id, label) in [
-            (1, "设备音量…"),
-            (
-                2,
-                if enabled {
-                    "暂停音频"
-                } else {
-                    "启用音频"
-                },
-            ),
-            (3, raise.as_str()),
-            (4, lower.as_str()),
-            (5, "显示主窗口"),
-            (6, "服务信息"),
-            (7, "设置"),
+            (1, toggle_label),
+            (2, "显示主窗口"),
+            (3, "服务信息"),
+            (4, "设置"),
         ] {
             unsafe { AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label)) }?;
         }
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, w!("")) }?;
-        unsafe { AppendMenuW(menu, MF_STRING, 8, w!("退出")) }?;
+        unsafe { AppendMenuW(menu, MF_STRING, 5, w!("退出")) }?;
         let _ = unsafe { SetForegroundWindow(hwnd) };
-        let mut point = POINT::default();
-        unsafe { GetCursorPos(&mut point) }?;
         let id = unsafe {
             TrackPopupMenu(
                 menu,
@@ -191,13 +184,11 @@ fn menu(hwnd: HWND) -> Result<()> {
         }
         .0;
         let command = match id {
-            1 | 5 => Some(Command::Show(Page::Receivers)),
-            2 => Some(Command::Toggle),
-            3 => Some(Command::AdjustAll(1)),
-            4 => Some(Command::AdjustAll(-1)),
-            6 => Some(Command::Show(Page::Information)),
-            7 => Some(Command::Show(Page::Settings)),
-            8 => Some(Command::Exit),
+            1 => Some(Command::Toggle),
+            2 => Some(Command::Show(Page::Receivers)),
+            3 => Some(Command::Show(Page::Information)),
+            4 => Some(Command::Show(Page::Settings)),
+            5 => Some(Command::Exit),
             _ => None,
         };
         if let Some(command) = command {
@@ -227,10 +218,16 @@ unsafe extern "system" fn window_proc(
         return LRESULT(0);
     }
     if message == CALLBACK {
-        match lparam.0 as u32 & 0xffff {
-            WM_LBUTTONUP | NIN_SELECT => send(Command::Show(Page::Receivers)),
-            WM_CONTEXTMENU | WM_RBUTTONUP => {
-                if let Err(error) = menu(hwnd) {
+        let version_4 =
+            STATE.with(|state| state.borrow().as_ref().is_some_and(|state| state.version_4));
+        match (version_4, lparam.0 as u32 & 0xffff) {
+            (_, WM_LBUTTONUP) | (true, NIN_KEYSELECT) => send(Command::Toggle),
+            (true, WM_CONTEXTMENU) | (false, WM_RBUTTONUP) => {
+                let anchor = version_4.then_some(POINT {
+                    x: i32::from(wparam.0 as i16),
+                    y: i32::from((wparam.0 >> 16) as i16),
+                });
+                if let Err(error) = menu(hwnd, anchor) {
                     tracing::warn!(%error, "could not open tray menu");
                 }
             }

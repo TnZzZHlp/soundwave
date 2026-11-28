@@ -13,7 +13,7 @@ use clap::Parser;
     about = "Stream Windows system audio to Android over LAN QUIC"
 )]
 pub struct ServerArgs {
-    /// UDP address on which the QUIC server listens.
+    /// QUIC UDP listen address. Use 0.0.0.0 to listen on all IPv4 interfaces.
     #[arg(long, default_value = "0.0.0.0:48400")]
     pub bind: SocketAddr,
 
@@ -21,7 +21,7 @@ pub struct ServerArgs {
     #[arg(long, value_name = "DIRECTORY")]
     pub identity_dir: Option<PathBuf>,
 
-    /// IPv4 address advertised in the pairing QR code without changing the listen socket.
+    /// Advertise only this IPv4 address for pairing, without changing the listen socket.
     #[arg(long, value_name = "IPv4")]
     pub pairing_host: Option<Ipv4Addr>,
 

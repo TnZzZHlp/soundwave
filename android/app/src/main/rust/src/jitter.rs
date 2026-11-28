@@ -135,7 +135,7 @@ impl JitterBuffer {
     }
 }
 
-const fn sequence_is_before(sequence: u32, reference: u32) -> bool {
+pub(super) const fn sequence_is_before(sequence: u32, reference: u32) -> bool {
     let distance = sequence.wrapping_sub(reference);
     distance != 0 && distance >= (1_u32 << 31)
 }
@@ -187,6 +187,20 @@ mod tests {
         assert_eq!(sequences(jitter.push(packet(2))), vec![1, 2]);
         assert_eq!(sequences(jitter.push(packet(4))), Vec::<u32>::new());
         assert_eq!(sequences(jitter.push(packet(3))), vec![3, 4]);
+        assert_eq!(jitter.lost_packets(), 0);
+    }
+
+    #[test]
+    fn reorders_across_sequence_wrap() {
+        let mut jitter = JitterBuffer::new(2);
+        let _ = jitter.push(packet(u32::MAX - 1));
+        assert_eq!(
+            sequences(jitter.push(packet(u32::MAX))),
+            vec![u32::MAX - 1, u32::MAX]
+        );
+        assert!(jitter.push(packet(1)).is_empty());
+        assert_eq!(sequences(jitter.push(packet(0))), vec![0, 1]);
+        assert_eq!(jitter.late_packets(), 0);
         assert_eq!(jitter.lost_packets(), 0);
     }
 

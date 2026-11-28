@@ -1,7 +1,16 @@
 use std::sync::{
-    Condvar, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
 };
+
+use arc_swap::ArcSwapOption;
+
+use crate::{
+    device_control::DeviceControl,
+    ring_buffer::{PCM_RING_CAPACITY_SAMPLES, PcmRingBuffer},
+};
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_PENDING_VOLUME_STEPS: i32 = 100;
 
@@ -27,12 +36,49 @@ impl ClientState {
     }
 }
 
+pub struct PlaybackSession {
+    pub id: u64,
+    pub ring: Arc<PcmRingBuffer>,
+    pub device: DeviceControl,
+    pub audio_active: AtomicBool,
+    volume_adjustment: Mutex<i32>,
+}
+
+impl PlaybackSession {
+    pub fn new() -> Self {
+        Self {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            ring: Arc::new(PcmRingBuffer::new(PCM_RING_CAPACITY_SAMPLES)),
+            device: DeviceControl::default(),
+            audio_active: AtomicBool::new(false),
+            volume_adjustment: Mutex::new(0),
+        }
+    }
+
+    pub fn add_volume_adjustment(&self, steps: i8) {
+        let mut pending = self
+            .volume_adjustment
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *pending = pending
+            .saturating_add(i32::from(steps))
+            .clamp(-MAX_PENDING_VOLUME_STEPS, MAX_PENDING_VOLUME_STEPS);
+    }
+
+    pub fn take_volume_adjustment(&self) -> i32 {
+        let mut pending = self
+            .volume_adjustment
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        std::mem::take(&mut *pending)
+    }
+}
+
 /// Lock-free counters consulted by the UI and foreground service. The last
 /// error is only accessed from UI/control calls, never from audio playback.
-#[derive(Debug)]
 pub struct SharedState {
     state: AtomicI32,
-    audio_active: AtomicBool,
+    pub playback: ArcSwapOption<PlaybackSession>,
     revision: Mutex<u64>,
     changed: Condvar,
     received_packets: AtomicU64,
@@ -40,8 +86,6 @@ pub struct SharedState {
     late_packets: AtomicU64,
     rtt_ms: AtomicU64,
     jitter_buffer_ms: AtomicU64,
-    volume_adjustment: Mutex<i32>,
-    pub device: crate::device_control::DeviceControl,
     last_error: Mutex<String>,
 }
 
@@ -49,7 +93,7 @@ impl Default for SharedState {
     fn default() -> Self {
         Self {
             state: AtomicI32::new(ClientState::Idle as i32),
-            audio_active: AtomicBool::new(false),
+            playback: ArcSwapOption::const_empty(),
             revision: Mutex::new(0),
             changed: Condvar::new(),
             received_packets: AtomicU64::new(0),
@@ -57,8 +101,6 @@ impl Default for SharedState {
             late_packets: AtomicU64::new(0),
             rtt_ms: AtomicU64::new(0),
             jitter_buffer_ms: AtomicU64::new(0),
-            volume_adjustment: Mutex::new(0),
-            device: crate::device_control::DeviceControl::default(),
             last_error: Mutex::new(String::new()),
         }
     }
@@ -66,35 +108,31 @@ impl Default for SharedState {
 
 impl SharedState {
     pub fn begin_connecting(&self) {
-        self.received_packets.store(0, Ordering::Relaxed);
-        self.lost_packets.store(0, Ordering::Relaxed);
-        self.late_packets.store(0, Ordering::Relaxed);
-        self.rtt_ms.store(0, Ordering::Relaxed);
-        self.jitter_buffer_ms.store(0, Ordering::Relaxed);
-        self.take_volume_adjustment();
         if let Ok(mut error) = self.last_error.lock() {
             error.clear();
         }
         self.set(ClientState::Connecting);
     }
 
+    pub fn begin_playback(&self, playback: Arc<PlaybackSession>) {
+        self.received_packets.store(0, Ordering::Relaxed);
+        self.lost_packets.store(0, Ordering::Relaxed);
+        self.late_packets.store(0, Ordering::Relaxed);
+        self.rtt_ms.store(0, Ordering::Relaxed);
+        self.playback.store(Some(playback));
+        self.notify_changed();
+    }
+
     pub fn set(&self, state: ClientState) {
-        if state != ClientState::Connected {
-            self.set_audio_active(false);
-            self.take_volume_adjustment();
-            self.device.reset();
-        }
-        if self.state.swap(state as i32, Ordering::AcqRel) != state as i32 {
+        let previous = self.state.swap(state as i32, Ordering::AcqRel);
+        let ended = self.playback.swap(None).is_some();
+        if ended || previous != state as i32 {
             self.notify_changed();
         }
     }
 
-    pub fn audio_active(&self) -> bool {
-        self.audio_active.load(Ordering::Acquire)
-    }
-
-    pub fn set_audio_active(&self, active: bool) {
-        if self.audio_active.swap(active, Ordering::AcqRel) != active {
+    pub fn set_audio_active(&self, playback: &PlaybackSession, active: bool) {
+        if playback.audio_active.swap(active, Ordering::AcqRel) != active {
             self.notify_changed();
         }
     }
@@ -123,7 +161,11 @@ impl SharedState {
     }
 
     pub fn state(&self) -> ClientState {
-        ClientState::from_raw(self.state.load(Ordering::Acquire))
+        if self.playback.load().is_some() {
+            ClientState::Connected
+        } else {
+            ClientState::from_raw(self.state.load(Ordering::Acquire))
+        }
     }
 
     pub fn set_error(&self, error: &impl ToString) {
@@ -179,26 +221,6 @@ impl SharedState {
     pub fn set_jitter_buffer_ms(&self, value: u64) {
         self.jitter_buffer_ms.store(value, Ordering::Relaxed);
     }
-
-    pub fn add_volume_adjustment(&self, steps: i8) {
-        let mut pending = self
-            .volume_adjustment
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *pending = pending
-            .saturating_add(i32::from(steps))
-            .clamp(-MAX_PENDING_VOLUME_STEPS, MAX_PENDING_VOLUME_STEPS);
-        drop(pending);
-        self.notify_changed();
-    }
-
-    pub fn take_volume_adjustment(&self) -> i32 {
-        let mut pending = self
-            .volume_adjustment
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        std::mem::take(&mut *pending)
-    }
 }
 
 #[cfg(test)]
@@ -209,13 +231,14 @@ mod tests {
     fn resource_updates_are_observable_even_before_waiting() {
         let state = SharedState::default();
         let revision = state.wait_for_update(u64::MAX);
-        state.set(ClientState::Connected);
-        state.set_audio_active(true);
+        let playback = Arc::new(PlaybackSession::new());
+        state.begin_playback(playback.clone());
+        state.set_audio_active(&playback, true);
         let connected = state.wait_for_update(revision);
         assert_ne!(connected, revision);
-        assert!(state.audio_active());
+        assert!(playback.audio_active.load(Ordering::Acquire));
         state.set(ClientState::Connecting);
         assert_ne!(state.wait_for_update(connected), connected);
-        assert!(!state.audio_active());
+        assert!(state.playback.load().is_none());
     }
 }

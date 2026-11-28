@@ -153,6 +153,15 @@ pub fn parse_fingerprint(input: &str) -> Result<[u8; 32], TransportError> {
     Ok(fingerprint)
 }
 
+pub fn new_reconnect_token() -> Result<[u8; 16], TransportError> {
+    let mut token = [0; 16];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut token)
+        .map_err(|_| TransportError::Quinn("could not generate reconnect token".into()))?;
+    Ok(token)
+}
+
 /// Builds a QUIC configuration pinned to one SHA-256 server certificate.
 ///
 /// Unlike an insecure "accept any certificate" verifier, this makes a LAN

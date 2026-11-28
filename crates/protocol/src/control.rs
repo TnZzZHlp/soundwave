@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ControlError;
 
-pub const PROTOCOL_VERSION: u16 = 8;
+pub const PROTOCOL_VERSION: u16 = 9;
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u8 = 2;
 pub const CALIBRATION_FREQUENCIES: [f64; 6] = [317.0, 503.0, 797.0, 1259.0, 1999.0, 3163.0];
@@ -58,6 +58,13 @@ pub enum ControlMessage {
     CalibrationSession {
         request_id: u32,
         action: CalibrationAction,
+    },
+    ReceiverSession {
+        reconnect_token: [u8; 16],
+        attempt: u64,
+    },
+    AudioResumed {
+        next_sequence: u32,
     },
 }
 

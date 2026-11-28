@@ -11,7 +11,7 @@ mod config;
 mod loudness;
 #[cfg(windows)]
 mod network;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 mod pairing;
 #[cfg(windows)]
 mod ui;

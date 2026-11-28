@@ -20,7 +20,6 @@ pub(super) enum Page {
 pub(super) enum Command {
     Show(Page),
     Toggle,
-    AdjustAll(i8),
     OpenCalibration,
     CloseCalibration,
     SetMaster(u64),
@@ -39,6 +38,7 @@ pub(super) enum Command {
     SaveProfile(String, bool),
     DeleteProfile,
     Exit,
+    SelectPairing(usize),
     CopyPairing,
     CopyFingerprint,
 }
@@ -481,46 +481,6 @@ impl Controller {
             Command::DeleteProfile => {
                 if let Some(draft) = self.view().draft {
                     self.server.volume.delete(draft.id)?;
-                }
-            }
-            Command::AdjustAll(steps) => {
-                if self.receivers.len() == 1 {
-                    let device = self.receivers[0].device.clone().context("设备尚未就绪")?;
-                    ensure!(!device.fixed && !device.failed, "设备无法调整扬声器音量");
-                    let index = i32::from(device.volume) + i32::from(steps);
-                    let index =
-                        index.clamp(i32::from(device.minimum), i32::from(device.maximum)) as u16;
-                    self.server
-                        .volume
-                        .set_volume(&self.server.registry, index)?;
-                    self.notice.clear();
-                    return Ok(());
-                }
-                let profile = self
-                    .view()
-                    .library
-                    .current()
-                    .cloned()
-                    .context("请先保存主从校准配置")?;
-                let snapshots = self.server.registry.snapshots();
-                let devices = snapshots
-                    .iter()
-                    .filter_map(|r| r.device.as_ref())
-                    .collect::<Vec<_>>();
-                let participants = profile.participating(&devices);
-                let available = profile.available(&participants);
-                let next = if steps > 0 {
-                    available.into_iter().find(|index| *index > profile.volume)
-                } else {
-                    available
-                        .into_iter()
-                        .rev()
-                        .find(|index| *index < profile.volume)
-                };
-                if let Some(index) = next {
-                    self.server
-                        .volume
-                        .set_volume(&self.server.registry, index)?;
                 }
             }
             _ => {}

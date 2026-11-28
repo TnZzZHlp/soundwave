@@ -1,7 +1,7 @@
 use std::{sync::mpsc::Receiver, time::Duration};
 
 use gpui::{prelude::*, *};
-use qrcodegen::{QrCode, QrCodeEcc};
+use qrcodegen::QrCode;
 
 use super::{
     controls::SliderKind,
@@ -75,10 +75,7 @@ impl Dashboard {
             .pairing
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|p| {
-                QrCode::encode_text(&p.uri, QrCodeEcc::Medium)
-                    .map_err(|error| format!("二维码生成失败：{error:?}"))
-            });
+            .and_then(|candidates| qr::encode(&candidates.selected().uri));
         window.on_window_should_close(cx, |window, _| {
             native::hide(window);
             false
@@ -128,10 +125,22 @@ impl Dashboard {
             Command::CopyFingerprint => cx.write_to_clipboard(ClipboardItem::new_string(
                 self.controller.server.info.fingerprint.clone(),
             )),
-            Command::CopyPairing => {
-                if let Ok(pairing) = &self.controller.server.info.pairing {
-                    cx.write_to_clipboard(ClipboardItem::new_string(pairing.uri.clone()));
+            Command::SelectPairing(index) => {
+                if let Ok(candidates) = &mut self.controller.server.info.pairing
+                    && let Some(pairing) = candidates.select(*index)
+                {
+                    self.matrix = qr::encode(&pairing.uri);
+                    cx.notify();
                 }
+                return;
+            }
+            Command::CopyPairing => {
+                if let Ok(candidates) = &self.controller.server.info.pairing {
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        candidates.selected().uri.clone(),
+                    ));
+                }
+                return;
             }
             Command::OpenCalibration => {
                 self.open_calibration(cx);
@@ -173,18 +182,44 @@ impl Dashboard {
             .w(px(342.))
             .flex_shrink_0()
             .child(div().text_lg().child("配对手机"));
+        let candidates = info.pairing.as_ref().ok();
+        if let Some(candidates) = candidates.filter(|c| c.candidates().len() > 1) {
+            let selected = candidates.selected().endpoint;
+            panel = panel.child(
+                div().flex().flex_wrap().gap_2().children(
+                    candidates
+                        .candidates()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, pairing)| {
+                            self.button(
+                                ("pairing-ip", index),
+                                pairing.endpoint.ip().to_string(),
+                                true,
+                                Command::SelectPairing(index),
+                                cx,
+                            )
+                            .when(pairing.endpoint == selected, |el| {
+                                el.border_color(self.colors.accent)
+                            })
+                        }),
+                ),
+            );
+        }
         panel = match &self.matrix {
             Ok(matrix) => panel.child(qr::render(matrix.clone())),
             Err(error) => panel.child(div().text_color(self.colors.muted).child(error.clone())),
         };
-        if let Ok(pairing) = &info.pairing {
-            panel = panel.child(pairing.endpoint.to_string()).child(self.button(
-                "copy-pairing",
-                "复制配对链接",
-                true,
-                Command::CopyPairing,
-                cx,
-            ));
+        if let Some(candidates) = candidates {
+            panel = panel
+                .child(candidates.selected().endpoint.to_string())
+                .child(self.button(
+                    "copy-pairing",
+                    "复制配对链接",
+                    true,
+                    Command::CopyPairing,
+                    cx,
+                ));
         }
         panel.child(
             div()
@@ -394,7 +429,7 @@ impl Dashboard {
             .child(format!("绑定地址：{}", info.bind))
             .child(format!("身份文件目录：{}", info.identity_dir.display()))
             .child(match &info.pairing {
-                Ok(pairing) => format!("配对地址：{}", pairing.endpoint),
+                Ok(candidates) => format!("配对地址：{}", candidates.selected().endpoint),
                 Err(error) => format!("无法配对：{error}"),
             })
             .child("Soundwave 采集 Windows 默认输出设备的音频。")
@@ -514,7 +549,7 @@ impl Render for Dashboard {
                 div()
                     .text_xs()
                     .text_color(self.colors.muted)
-                    .child("关闭窗口后，Soundwave 将继续在系统托盘中运行。"),
+                    .child("关闭窗口后仍在托盘运行。右键单击托盘图标可重新打开主窗口。"),
             )
     }
 }

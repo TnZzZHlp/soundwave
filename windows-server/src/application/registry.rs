@@ -6,6 +6,7 @@ use std::{
 };
 
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use audio_stream_protocol::{CalibrationAction, ControlMessage, DeviceStatus, VolumePurpose};
@@ -45,6 +46,7 @@ struct RegistryState {
 struct Receiver {
     peer: SocketAddr,
     controls: mpsc::Sender<ControlMessage>,
+    reconnect: Option<Reconnect>,
     device: Option<DeviceStatus>,
     replies: BTreeMap<u32, DeviceStatus>,
     tone_replies: BTreeMap<u32, (bool, bool)>,
@@ -59,6 +61,12 @@ struct Receiver {
     panel_barrier: Option<u32>,
 }
 
+pub struct Reconnect {
+    pub token: [u8; 16],
+    pub attempt: u64,
+    pub stop: CancellationToken,
+}
+
 /// A registered receiver; dropping it removes the receiver from the registry.
 pub struct ReceiverGuard {
     registry: ReceiverRegistry,
@@ -68,13 +76,45 @@ pub struct ReceiverGuard {
 impl ReceiverRegistry {
     /// Publishes a freshly ready receiver and returns the send side of its
     /// control-message queue. Dropping the returned guard deregisters it.
+    #[cfg(test)]
     pub fn register(
         &self,
         peer: SocketAddr,
         controls: mpsc::Sender<ControlMessage>,
     ) -> ReceiverGuard {
+        self.register_session(peer, controls, None).unwrap()
+    }
+
+    pub fn register_session(
+        &self,
+        peer: SocketAddr,
+        controls: mpsc::Sender<ControlMessage>,
+        reconnect: Option<Reconnect>,
+    ) -> anyhow::Result<ReceiverGuard> {
         let (id, count) = {
             let mut state = self.lock();
+            if let Some(next) = &reconnect
+                && let Some((&old_id, old)) = state.receivers.iter().find_map(|(id, receiver)| {
+                    receiver
+                        .reconnect
+                        .as_ref()
+                        .filter(|old| old.token == next.token)
+                        .map(|old| (id, old))
+                })
+            {
+                anyhow::ensure!(
+                    next.attempt > old.attempt,
+                    "obsolete receiver connection attempt"
+                );
+                old.stop.cancel();
+                if let Some(old) = state.receivers.remove(&old_id) {
+                    old.playback.store(false, Ordering::Release);
+                }
+                for receiver in state.receivers.values_mut() {
+                    receiver.approved = false;
+                    publish(receiver);
+                }
+            }
             let id = state.next_id;
             state.next_id = state.next_id.wrapping_add(1);
             state.receivers.insert(
@@ -82,6 +122,7 @@ impl ReceiverRegistry {
                 Receiver {
                     peer,
                     controls,
+                    reconnect,
                     device: None,
                     replies: BTreeMap::new(),
                     tone_replies: BTreeMap::new(),
@@ -115,10 +156,10 @@ impl ReceiverRegistry {
             );
         }
 
-        ReceiverGuard {
+        Ok(ReceiverGuard {
             registry: self.clone(),
             id,
-        }
+        })
     }
 
     /// Sends one control message to every connected receiver. Receivers whose
@@ -420,7 +461,8 @@ impl ReceiverRegistry {
         let (removed, count) = {
             let mut state = self.lock();
             let removed = state.receivers.remove(&id);
-            if removed.is_some() {
+            if let Some(receiver) = &removed {
+                receiver.playback.store(false, Ordering::Release);
                 for receiver in state.receivers.values_mut() {
                     receiver.approved = false;
                 }
@@ -486,5 +528,88 @@ fn settle(state: &mut RegistryState) {
 impl Drop for ReceiverGuard {
     fn drop(&mut self) {
         self.registry.remove(self.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_attempt_replaces_stale_session_without_losing_single_receiver_bypass() {
+        let registry = ReceiverRegistry::default();
+        let token = [3; 16];
+        let old_stop = CancellationToken::new();
+        let (old_tx, _old_rx) = mpsc::channel(16);
+        let old = registry
+            .register_session(
+                "192.0.2.10:1001".parse().unwrap(),
+                old_tx,
+                Some(Reconnect {
+                    token,
+                    attempt: 0,
+                    stop: old_stop.clone(),
+                }),
+            )
+            .unwrap();
+        let status = DeviceStatus {
+            request_id: 1,
+            device_id: "phone".into(),
+            name: "Phone".into(),
+            volume: 5,
+            minimum: 0,
+            maximum: 15,
+            fixed: false,
+            speaker: true,
+            failed: false,
+        };
+        registry.update_device(old.id(), status.clone());
+        let old_gate = registry.playback_gate(old.id());
+        assert!(old_gate.load(Ordering::Acquire));
+
+        let new_stop = CancellationToken::new();
+        let (new_tx, _new_rx) = mpsc::channel(16);
+        let new = registry
+            .register_session(
+                "192.0.2.10:1002".parse().unwrap(),
+                new_tx.clone(),
+                Some(Reconnect {
+                    token,
+                    attempt: 1,
+                    stop: new_stop.clone(),
+                }),
+            )
+            .unwrap();
+        assert!(old_stop.is_cancelled());
+        assert!(!old_gate.load(Ordering::Acquire));
+        assert!(!registry.playback_gate(new.id()).load(Ordering::Acquire));
+        assert!(
+            registry
+                .register_session(
+                    "192.0.2.10:1003".parse().unwrap(),
+                    new_tx,
+                    Some(Reconnect {
+                        token,
+                        attempt: 0,
+                        stop: CancellationToken::new()
+                    })
+                )
+                .is_err()
+        );
+        registry.update_device(new.id(), status.clone());
+        registry.update_device(
+            old.id(),
+            DeviceStatus {
+                device_id: String::new(),
+                ..status
+            },
+        );
+        drop(old);
+
+        assert!(!new_stop.is_cancelled());
+        let receivers = registry.snapshots();
+        assert_eq!(receivers.len(), 1);
+        assert_eq!(receivers[0].id, new.id());
+        assert!(receivers[0].direct && receivers[0].playing);
     }
 }

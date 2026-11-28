@@ -6,7 +6,7 @@ use super::{
     calibration::CalibrationController, registry::ReceiverRegistry,
     volume_control::VolumeController,
 };
-use crate::{audio::transmission::AudioTransmissionGate, pairing::PairingInfo};
+use crate::{audio::transmission::AudioTransmissionGate, pairing::PairingCandidates};
 
 pub(crate) struct ServerInfo {
     pub device_name: String,
@@ -17,7 +17,7 @@ pub(crate) struct ServerInfo {
     pub bind: SocketAddr,
     pub fingerprint: String,
     pub identity_dir: PathBuf,
-    pub pairing: Result<PairingInfo, String>,
+    pub pairing: Result<PairingCandidates, String>,
 }
 
 pub(crate) struct ServerState {

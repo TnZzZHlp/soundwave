@@ -2,6 +2,8 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum TransportError {
+    #[error("control stream timed out")]
+    ControlTimeout,
     #[error("QUIC transport error: {0}")]
     Quinn(String),
     #[error("control message is {actual} bytes; maximum is {maximum}")]

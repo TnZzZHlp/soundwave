@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::Context;
 use crossbeam_channel::bounded;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -54,22 +54,8 @@ struct HubState {
 pub struct CaptureHandle {
     stop: CancellationToken,
     thread: JoinHandle<Result<(), crate::audio::capture::AudioError>>,
+    publisher: Option<JoinHandle<()>>,
     blocks: broadcast::Sender<Arc<PcmBlock>>,
-}
-
-impl CaptureHandle {
-    /// Creates a handle from a capture thread and its broadcast sender.
-    fn new(
-        stop: CancellationToken,
-        thread: JoinHandle<Result<(), crate::audio::capture::AudioError>>,
-        blocks: broadcast::Sender<Arc<PcmBlock>>,
-    ) -> Self {
-        Self {
-            stop,
-            thread,
-            blocks,
-        }
-    }
 }
 
 impl CaptureHub {
@@ -99,35 +85,36 @@ impl CaptureHub {
     /// Subscribes a receiver, starting the shared capture on the first
     /// subscription. The returned receiver yields every captured block; a slow
     /// consumer reports `Lagged` instead of blocking capture.
-    pub fn subscribe(&self) -> anyhow::Result<broadcast::Receiver<Arc<PcmBlock>>> {
-        let mut state = self.lock();
+    pub async fn subscribe(
+        &self,
+    ) -> anyhow::Result<(broadcast::Receiver<Arc<PcmBlock>>, CancellationToken)> {
+        let mut state = self.inner.state.lock().await;
         if state.capture.is_none() {
             state.capture = Some((self.inner.start_capture)()?);
             info!("started shared WASAPI capture for the first receiver");
         }
-        state.subscribers += 1;
-        let blocks = state
+        let capture = state
             .capture
             .as_ref()
-            .context("shared capture was not started")?
-            .blocks
-            .subscribe();
-        Ok(blocks)
+            .context("shared capture was not started")?;
+        anyhow::ensure!(
+            state.subscribers == 0 || !capture.stop.is_cancelled(),
+            "shared capture is stopping"
+        );
+        let subscription = (capture.blocks.subscribe(), capture.stop.clone());
+        state.subscribers += 1;
+        Ok(subscription)
     }
 
     /// Drops one subscription, stopping and joining capture when the last
     /// receiver leaves.
     pub async fn unsubscribe(&self) {
-        let capture = {
-            let mut state = self.lock();
-            state.subscribers = state.subscribers.saturating_sub(1);
-            if state.subscribers > 0 {
-                None
-            } else {
-                state.capture.take()
-            }
-        };
-        let Some(capture) = capture else {
+        let mut state = self.inner.state.lock().await;
+        state.subscribers -= 1;
+        if state.subscribers > 0 {
+            return;
+        }
+        let Some(capture) = state.capture.take() else {
             return;
         };
 
@@ -148,27 +135,21 @@ impl CaptureHub {
     }
 
     fn join_capture(capture: CaptureHandle) -> anyhow::Result<()> {
-        capture
-            .thread
-            .join()
+        let result = capture.thread.join();
+        if let Some(publisher) = capture.publisher {
+            publisher
+                .join()
+                .map_err(|_| anyhow::anyhow!("WASAPI capture fan-out thread panicked"))?;
+        }
+        result
             .map_err(|_| anyhow::anyhow!("WASAPI capture thread panicked"))?
             .map_err(|error| anyhow::anyhow!(error))
-    }
-
-    fn lock(&self) -> MutexGuard<'_, HubState> {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
     }
 }
 
 impl Drop for HubInner {
     fn drop(&mut self) {
-        let state = self
-            .state
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
+        let state = self.state.get_mut();
         if let Some(capture) = state.capture.take() {
             capture.stop.cancel();
             let _ = CaptureHub::join_capture(capture);
@@ -196,9 +177,10 @@ fn start_wasapi_capture(
 
     let publisher_stop = stop.clone();
     let publish = blocks.clone();
-    thread::Builder::new()
+    let publisher = thread::Builder::new()
         .name("capture-fanout".to_owned())
         .spawn(move || {
+            let _cancel_on_exit = publisher_stop.clone().drop_guard();
             while !publisher_stop.is_cancelled() {
                 match receiver.recv_timeout(Duration::from_millis(100)) {
                     Ok(block) => {
@@ -211,10 +193,20 @@ fn start_wasapi_capture(
                 }
             }
             debug!("capture fan-out thread stopped");
-        })
-        .context("could not start capture fan-out thread")?;
-
-    Ok(CaptureHandle::new(stop, thread, blocks))
+        });
+    match publisher {
+        Ok(publisher) => Ok(CaptureHandle {
+            stop,
+            thread,
+            publisher: Some(publisher),
+            blocks,
+        }),
+        Err(error) => {
+            stop.cancel();
+            let _ = thread.join();
+            Err(error).context("could not start capture fan-out thread")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -237,37 +229,43 @@ mod tests {
             }
             Ok(())
         });
-        CaptureHandle::new(stop, thread, blocks)
+        CaptureHandle {
+            stop,
+            thread,
+            publisher: None,
+            blocks,
+        }
     }
 
-    #[test]
-    fn reconnecting_receiver_keeps_capture_running_for_the_other_receiver() {
+    #[tokio::test]
+    async fn reconnecting_receiver_keeps_capture_running_for_the_other_receiver() {
         let starts = Arc::new(AtomicUsize::new(0));
         let starter_count = starts.clone();
         let hub = CaptureHub::with_starter(Arc::new(AtomicU64::new(0)), move || {
             let (blocks, _) = broadcast::channel(2);
             Ok(fake_capture(starter_count.clone(), blocks))
         });
-        let mut first = hub.subscribe().unwrap();
+        let (mut first, stop) = hub.subscribe().await.unwrap();
         let second_hub = hub.clone();
-        let second = second_hub.subscribe().unwrap();
-        let (stop, blocks) = {
-            let state = hub.lock();
-            let capture = state.capture.as_ref().unwrap();
-            (capture.stop.clone(), capture.blocks.clone())
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let (second, _) = second_hub.subscribe().await.unwrap();
+        let blocks = hub
+            .inner
+            .state
+            .lock()
+            .await
+            .capture
+            .as_ref()
+            .unwrap()
+            .blocks
+            .clone();
 
         drop(second);
-        runtime.block_on(second_hub.unsubscribe());
+        second_hub.unsubscribe().await;
         drop(second_hub);
         assert!(!stop.is_cancelled());
 
         let reconnected_hub = hub.clone();
-        let mut reconnected = reconnected_hub.subscribe().unwrap();
+        let (mut reconnected, _) = reconnected_hub.subscribe().await.unwrap();
         assert_eq!(starts.load(Ordering::Relaxed), 1);
         blocks
             .send(Arc::new(PcmBlock {
@@ -279,16 +277,41 @@ mod tests {
         assert_eq!(reconnected.try_recv().unwrap().timestamp, 42);
 
         drop(reconnected);
-        runtime.block_on(reconnected_hub.unsubscribe());
+        reconnected_hub.unsubscribe().await;
         drop(reconnected_hub);
         assert!(!stop.is_cancelled());
         drop(first);
-        runtime.block_on(hub.unsubscribe());
+        hub.unsubscribe().await;
         assert!(stop.is_cancelled());
     }
 
-    #[test]
-    fn capture_starts_once_for_overlapping_receivers_and_stops_after_the_last() {
+    #[tokio::test]
+    async fn failed_capture_notifies_all_receivers_and_next_subscription_restarts_it() {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let starter_count = starts.clone();
+        let hub = CaptureHub::with_starter(Arc::new(AtomicU64::new(0)), move || {
+            let (blocks, _) = broadcast::channel(2);
+            Ok(fake_capture(starter_count.clone(), blocks))
+        });
+        let (first, stopped) = hub.subscribe().await.unwrap();
+        let (second, second_stopped) = hub.subscribe().await.unwrap();
+        stopped.cancel();
+        assert!(second_stopped.is_cancelled());
+        assert!(hub.subscribe().await.is_err());
+        drop(first);
+        hub.unsubscribe().await;
+        drop(second);
+        hub.unsubscribe().await;
+
+        let (reconnected, stopped) = hub.subscribe().await.unwrap();
+        assert!(!stopped.is_cancelled());
+        assert_eq!(starts.load(Ordering::Relaxed), 2);
+        drop(reconnected);
+        hub.unsubscribe().await;
+    }
+
+    #[tokio::test]
+    async fn capture_starts_once_for_overlapping_receivers_and_stops_after_the_last() {
         let starts = Arc::new(AtomicUsize::new(0));
         let starter_count = starts.clone();
         let hub = CaptureHub::with_starter(Arc::new(AtomicU64::new(0)), move || {
@@ -296,8 +319,8 @@ mod tests {
             Ok(fake_capture(starter_count.clone(), blocks))
         });
 
-        let first = hub.subscribe().unwrap();
-        let second = hub.subscribe().unwrap();
+        let (first, _) = hub.subscribe().await.unwrap();
+        let (second, _) = hub.subscribe().await.unwrap();
         assert_eq!(
             starts.load(Ordering::Relaxed),
             1,
@@ -305,11 +328,7 @@ mod tests {
         );
         drop(first);
 
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(hub.unsubscribe());
+        hub.unsubscribe().await;
         assert_eq!(
             starts.load(Ordering::Relaxed),
             1,
@@ -317,9 +336,9 @@ mod tests {
         );
 
         drop(second);
-        runtime.block_on(hub.unsubscribe());
+        hub.unsubscribe().await;
         assert!(
-            hub.lock().capture.is_none(),
+            hub.inner.state.lock().await.capture.is_none(),
             "capture stopped after the last receiver"
         );
     }

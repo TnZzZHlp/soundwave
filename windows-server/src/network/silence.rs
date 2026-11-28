@@ -26,7 +26,7 @@ impl SilenceDetector {
             self.silent_since = None;
             self.idle = false;
         }
-        (!self.idle, self.idle && !was_idle)
+        (!self.idle, self.idle != was_idle)
     }
 }
 
@@ -42,7 +42,7 @@ mod tests {
         assert_eq!(detector.update(14_400, true, true), (true, false));
         assert_eq!(detector.update(14_880, true, true), (false, true));
         assert_eq!(detector.update(15_360, true, true), (false, false));
-        assert_eq!(detector.update(15_840, false, true), (true, false));
+        assert_eq!(detector.update(15_840, false, true), (true, true));
     }
 
     #[test]
@@ -50,6 +50,6 @@ mod tests {
         let mut detector = SilenceDetector::new();
         assert_eq!(detector.update(0, false, false), (false, true));
         assert_eq!(detector.update(480, true, true), (false, false));
-        assert_eq!(detector.update(960, false, true), (true, false));
+        assert_eq!(detector.update(960, false, true), (true, true));
     }
 }

@@ -8,9 +8,9 @@ mod pairing;
 
 pub use config::{
     CertificateIdentity, certificate_fingerprint, format_fingerprint, load_or_create_server_config,
-    make_pinned_client_config, make_server_config, parse_fingerprint,
+    make_pinned_client_config, make_server_config, new_reconnect_token, parse_fingerprint,
 };
-pub use control::{ControlReader, ControlWriter, MAX_CONTROL_MESSAGE_BYTES};
+pub use control::{CONTROL_TIMEOUT, ControlReader, ControlWriter, MAX_CONTROL_MESSAGE_BYTES};
 pub use datagram::{DatagramReceiver, DatagramSender};
 pub use error::TransportError;
 pub use pairing::encode_pairing_uri;

@@ -15,18 +15,24 @@ internal class DeviceVolumeControl(context: Context) {
     private val deviceId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID) ?: ""
     private val name = "${Build.MANUFACTURER} ${Build.MODEL}".take(80)
     private val handler = Handler(Looper.getMainLooper())
-    private var originalVolume: Int? = null
+    private data class Calibration(val session: Long, val volume: Int)
+
+    private var calibration: Calibration? = null
     private var deadline = 0L
     private var reportedVolume = -1
     private val watchdog = object : Runnable {
         override fun run() {
-            if (originalVolume != null && (SystemClock.elapsedRealtime() >= deadline || NativeBridge.nativeGetState() != NativeBridge.STATE_CONNECTED)) {
-                report(0, !cancelCalibration())
+            val session = NativeBridge.nativeGetAudioSession()
+            calibration?.let {
+                if (it.session != session || SystemClock.elapsedRealtime() >= deadline) {
+                    val failed = !cancelCalibration(it.session)
+                    if (it.session == session) report(session, 0, failed)
+                }
             }
-            if (NativeBridge.nativeGetState() == NativeBridge.STATE_CONNECTED &&
+            if (session != 0L &&
                 runCatching { manager.getStreamVolume(AudioManager.STREAM_MUSIC) != reportedVolume }.getOrDefault(false)
             ) {
-                report(0, false)
+                report(session, 0, false)
             }
             handler.postDelayed(this, 200)
         }
@@ -47,10 +53,10 @@ internal class DeviceVolumeControl(context: Context) {
         manager.unregisterAudioDeviceCallback(routeCallback)
     }
 
-    fun cancelCalibration(): Boolean {
-        NativeBridge.nativeStopTestTone()
-        val original = originalVolume ?: return true
-        originalVolume = null
+    fun cancelCalibration(session: Long = calibration?.session ?: NativeBridge.nativeGetAudioSession()): Boolean {
+        NativeBridge.nativeStopTestTone(session)
+        val original = calibration?.takeIf { it.session == session }?.volume ?: return true
+        calibration = null
         return runCatching {
             if (!speakerOnly()) return@runCatching false
             manager.setStreamVolume(AudioManager.STREAM_MUSIC, original, 0)
@@ -59,18 +65,19 @@ internal class DeviceVolumeControl(context: Context) {
     }
 
     private fun routeChanged() {
+        val session = NativeBridge.nativeGetAudioSession()
         val failed = runCatching {
             !speakerOnly() && !cancelCalibration()
         }.getOrElse {
             cancelCalibration()
             true
         }
-        report(0, failed)
+        report(session, 0, failed)
     }
 
-    fun applyPending() {
+    fun applyPending(session: Long) {
         while (true) {
-            val command = NativeBridge.nativeTakeDeviceCommand()
+            val command = NativeBridge.nativeTakeDeviceCommand(session)
             if (command == 0L) return
             val requestId = command ushr 24
             val operation = (command ushr 16) and 0xff
@@ -78,14 +85,15 @@ internal class DeviceVolumeControl(context: Context) {
             var restoredExpiredCalibration = false
             var commandVolume: Int? = null
             try {
-                if (originalVolume != null && SystemClock.elapsedRealtime() >= deadline) {
+                if (calibration?.session == session && SystemClock.elapsedRealtime() >= deadline) {
                     restoredExpiredCalibration = true
-                    failed = !cancelCalibration()
+                    failed = !cancelCalibration(session)
                 }
+                val calibrating = calibration?.session == session
                 when (operation) {
-                    1L -> if (originalVolume != null) deadline = SystemClock.elapsedRealtime() + 6000
+                    1L -> if (calibrating) deadline = SystemClock.elapsedRealtime() + 6000
                     2L, 6L, 7L -> {
-                        if (manager.isVolumeFixed || (operation != 2L && !speakerOnly()) || (operation == 6L && originalVolume == null) || (originalVolume != null && !speakerOnly())) {
+                        if (manager.isVolumeFixed || (operation != 2L && !speakerOnly()) || (operation == 6L && !calibrating) || (calibrating && !speakerOnly())) {
                             failed = true
                         } else {
                             val index = (command and 0xffff).toInt().coerceIn(minimum(), manager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
@@ -99,25 +107,25 @@ internal class DeviceVolumeControl(context: Context) {
                         if (manager.isVolumeFixed || !speakerOnly()) {
                             failed = true
                         } else {
-                            if (originalVolume == null) originalVolume = manager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            if (!calibrating) calibration = Calibration(session, manager.getStreamVolume(AudioManager.STREAM_MUSIC))
                             deadline = SystemClock.elapsedRealtime() + 6000
                         }
                     }
-                    4L -> failed = !cancelCalibration()
+                    4L -> failed = !cancelCalibration(session)
                     8L -> failed = true
                     5L -> {
                         val expected = (command and 0xffff).toInt()
-                        if (originalVolume == null || !speakerOnly() || manager.getStreamVolume(AudioManager.STREAM_MUSIC) != expected) {
+                        if (!calibrating || !speakerOnly() || manager.getStreamVolume(AudioManager.STREAM_MUSIC) != expected) {
                             failed = true
                         } else {
-                            originalVolume = null
+                            calibration = null
                         }
                     }
                 }
             } catch (_: RuntimeException) {
                 failed = true
             }
-            report(requestId, failed, operation == 1L && !restoredExpiredCalibration, commandVolume)
+            report(session, requestId, failed, operation == 1L && !restoredExpiredCalibration, commandVolume)
         }
     }
 
@@ -127,7 +135,8 @@ internal class DeviceVolumeControl(context: Context) {
         manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }.toIntArray(),
     )
 
-    private fun report(requestId: Long, failed: Boolean, observeExternalChange: Boolean = false, commandVolume: Int? = null) {
+    private fun report(session: Long, requestId: Long, failed: Boolean, observeExternalChange: Boolean = false, commandVolume: Int? = null) {
+        if (session == 0L || NativeBridge.nativeGetAudioSession() != session) return
         try {
             val volume = commandVolume ?: manager.getStreamVolume(AudioManager.STREAM_MUSIC)
             var values = volume.toLong()
@@ -137,12 +146,12 @@ internal class DeviceVolumeControl(context: Context) {
             if (speakerOnly()) values = values or (1L shl 49)
             if (failed) values = values or (1L shl 50)
             if (observeExternalChange && !failed && requestId != 0L && reportedVolume >= 0 && volume != reportedVolume) {
-                NativeBridge.nativeReportDevice(0, deviceId, name, values)
+                NativeBridge.nativeReportDevice(session, 0, deviceId, name, values)
             }
             if (!failed || commandVolume != null) reportedVolume = volume
-            NativeBridge.nativeReportDevice(requestId, deviceId, name, values)
+            NativeBridge.nativeReportDevice(session, requestId, deviceId, name, values)
         } catch (_: RuntimeException) {
-            NativeBridge.nativeReportDevice(requestId, deviceId, name, (1L shl 48) or (1L shl 50))
+            NativeBridge.nativeReportDevice(session, requestId, deviceId, name, (1L shl 48) or (1L shl 50))
         }
     }
 }

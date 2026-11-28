@@ -35,6 +35,8 @@ pub enum AudioError {
     Io(#[from] io::Error),
     #[error("WASAPI 返回了无效的 {0} 字节 f32 采集缓冲区")]
     InvalidCaptureBytes(usize),
+    #[error("Windows 默认输出设备已更改")]
+    DefaultDeviceChanged,
     #[error("采集线程异常终止")]
     ThreadPanicked,
 }
@@ -52,17 +54,14 @@ pub fn spawn_loopback_capture(
     thread::Builder::new()
         .name("wasapi-loopback".to_owned())
         .spawn(move || {
-            let result = capture_loop(
+            let _cancel_on_exit = stop.clone().drop_guard();
+            capture_loop(
                 sender,
                 eviction_receiver,
-                stop.clone(),
+                stop,
                 dropped_blocks,
                 transmission,
-            );
-            if result.is_err() {
-                stop.cancel();
-            }
-            result
+            )
         })
 }
 
@@ -112,6 +111,7 @@ fn capture_loop(
         .ok()
         .map_err(|error| AudioError::Com(error.to_string()))?;
     let device = get_default_device(&Direction::Render)?;
+    let device_id = device.get_id()?;
     let mut audio_client = device.get_iaudioclient()?;
 
     // Shared-mode WASAPI performs mature Windows sample-rate/channel conversion
@@ -143,6 +143,7 @@ fn capture_loop(
     let mut converted = Vec::with_capacity(raw.len() / std::mem::size_of::<f32>());
     let mut assembler = BlockAssembler::default();
     audio_client.start_stream()?;
+    let mut next_device_check = Instant::now() + Duration::from_secs(1);
 
     let capture_result = loop {
         if stop.is_cancelled() {
@@ -159,6 +160,13 @@ fn capture_loop(
                 return Ok(());
             }
             audio_client.start_stream()?;
+        }
+
+        if Instant::now() >= next_device_check {
+            if get_default_device(&Direction::Render)?.get_id()? != device_id {
+                break Err(AudioError::DefaultDeviceChanged);
+            }
+            next_device_check = Instant::now() + Duration::from_secs(1);
         }
 
         loop {

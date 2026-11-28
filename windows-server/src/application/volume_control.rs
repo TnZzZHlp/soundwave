@@ -529,10 +529,7 @@ impl VolumeController {
                             },
                         );
                     }
-                    Err(error) => {
-                        state.message = error.to_string();
-                        state.blocked.insert(master.id);
-                    }
+                    Err(error) => state.message = error.to_string(),
                 }
             }
             return;
@@ -598,10 +595,7 @@ impl VolumeController {
                                 },
                             );
                         }
-                        Err(error) => {
-                            state.message = error.to_string();
-                            state.blocked.insert(*id);
-                        }
+                        Err(error) => state.message = error.to_string(),
                     }
                 }
             }
@@ -1378,12 +1372,19 @@ mod tests {
                 ..slave_device
             },
         );
+        for request_id in 1..=16 {
+            registry
+                .send(slave.id(), ControlMessage::QueryDevice { request_id })
+                .unwrap();
+        }
         controller.tick(&registry);
         assert!(
             !registry
                 .playback_gate(slave.id())
                 .load(std::sync::atomic::Ordering::Acquire)
         );
+        while slave_rx.try_recv().is_ok() {}
+        controller.tick(&registry);
         assert!(matches!(
             slave_rx.try_recv().unwrap(),
             ControlMessage::SetVolume { index: 5, .. }

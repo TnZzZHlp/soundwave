@@ -1,16 +1,21 @@
 use std::sync::{Arc, atomic::Ordering};
 
 use anyhow::Context;
+use audio_stream_transport::CONTROL_TIMEOUT;
 use quinn::{Connection, VarInt};
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{
-    audio::transmission::AudioTransmissionGate,
-    network::server::{self, StreamCounters},
+    audio::{PcmBlock, transmission::AudioTransmissionGate},
+    network::server::{self, Handshake, StreamCounters},
 };
 
-use super::{hub::CaptureHub, registry::ReceiverRegistry};
+use super::{
+    hub::CaptureHub,
+    registry::{ReceiverRegistry, Reconnect},
+};
 
 /// Serves one receiver for as long as its QUIC connection lives.
 ///
@@ -26,55 +31,41 @@ pub async fn run(
 ) -> anyhow::Result<()> {
     let peer = connection.remote_address();
     let session_stop = server_shutdown.child_token();
-    let (mut control_writer, mut control_reader, frame_duration_ms) =
-        server::perform_handshake(&connection, &session_stop).await?;
+    let setup = async {
+        let handshake =
+            tokio::time::timeout(CONTROL_TIMEOUT, server::perform_handshake(&connection))
+                .await
+                .context("receiver handshake timed out")??;
+        let capture = hub
+            .subscribe()
+            .await
+            .context("could not subscribe the receiver to shared capture")?;
+        Ok::<_, anyhow::Error>((handshake, capture))
+    };
+    let setup = tokio::select! {
+        () = session_stop.cancelled() => return Ok(()),
+        setup = setup => setup,
+    };
+    let (handshake, (blocks, capture_stop)) = match setup {
+        Ok(setup) => setup,
+        Err(error) => {
+            connection.close(VarInt::from_u32(0), b"stream setup failed");
+            return Err(error);
+        }
+    };
 
-    let blocks = hub
-        .subscribe()
-        .context("could not subscribe the receiver to shared capture")?;
     let counters = Arc::new(StreamCounters::default());
-    // One outbound control queue per receiver carries both its own AudioIdle
-    // notices and the server-wide volume adjustments.
-    let (control_sender, control_receiver) = tokio::sync::mpsc::channel(16);
-    let guard = registry.register(peer, control_sender.clone());
-    let playback = registry.playback_gate(guard.id());
-    let network = server::spawn_datagram_sender(
-        connection.clone(),
-        blocks,
-        frame_duration_ms,
-        session_stop.clone(),
+    let result = serve(
+        &connection,
+        &registry,
+        session_stop,
+        handshake,
+        (blocks, capture_stop),
         counters.clone(),
         transmission,
-        server::ReceiverOutput {
-            controls: control_sender,
-            playback,
-        },
-    );
-    println!("\nClient connected:\n{peer}\n\nStreaming...");
-
-    server::process_control_messages(
-        &mut control_reader,
-        &mut control_writer,
-        &connection,
-        &session_stop,
-        control_receiver,
-        &registry,
-        guard.id(),
     )
     .await;
-
-    session_stop.cancel();
     connection.close(VarInt::from_u32(0), b"stream stopped");
-
-    match network.await {
-        Ok(Err(error)) => warn!(%error, "QUIC packet task ended with an error"),
-        Err(error) => warn!(%error, "QUIC packet task was cancelled"),
-        Ok(Ok(())) => {}
-    }
-
-    // Deregister before stopping capture so the UI never shows a receiver whose
-    // session has already ended.
-    drop(guard);
     hub.unsubscribe().await;
 
     info!(
@@ -89,5 +80,50 @@ pub async fn run(
         counters.packets_sent.load(Ordering::Relaxed),
         counters.packets_dropped.load(Ordering::Relaxed),
     );
-    Ok(())
+    result
+}
+
+async fn serve(
+    connection: &Connection,
+    registry: &ReceiverRegistry,
+    stop: CancellationToken,
+    handshake: Handshake,
+    (blocks, capture_stop): (broadcast::Receiver<Arc<PcmBlock>>, CancellationToken),
+    counters: Arc<StreamCounters>,
+    transmission: AudioTransmissionGate,
+) -> anyhow::Result<()> {
+    let Handshake {
+        mut writer,
+        mut reader,
+        frame_duration_ms,
+        reconnect_token,
+        attempt,
+    } = handshake;
+    let (control_sender, control_receiver) = tokio::sync::mpsc::channel(16);
+    let guard = registry.register_session(
+        connection.remote_address(),
+        control_sender.clone(),
+        Some(Reconnect {
+            token: reconnect_token,
+            attempt,
+            stop: stop.clone(),
+        }),
+    )?;
+    let playback = registry.playback_gate(guard.id());
+    let stream = async {
+        server::start_stream(&mut writer, frame_duration_ms).await?;
+        println!(
+            "\nClient connected:\n{}\n\nStreaming...",
+            connection.remote_address()
+        );
+        tokio::select! {
+            () = server::process_control_messages(&mut reader, &mut writer, connection, &stop, control_receiver, registry, guard.id()) => Ok(()),
+            result = server::send_datagrams(connection.clone(), blocks, frame_duration_ms, stop.clone(), counters, transmission, server::ReceiverOutput { controls: control_sender, playback }) => Ok(result?),
+        }
+    };
+    tokio::select! {
+        () = stop.cancelled() => Ok(()),
+        () = capture_stop.cancelled() => anyhow::bail!("shared capture has stopped"),
+        result = stream => result,
+    }
 }

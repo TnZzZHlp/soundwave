@@ -35,9 +35,9 @@ pub async fn run(
         .with_context(|| format!("无法在 {} 绑定 QUIC UDP 套接字", args.bind))?;
     let endpoint_address = endpoint.local_addr().context("无法确定 QUIC 监听地址")?;
     let fingerprint = audio_stream_transport::format_fingerprint(&identity.sha256_fingerprint);
-    let pairing = pairing::resolve_pairing_info(
+    let pairing = pairing::resolve_pairing_candidates(
         args.bind,
-        endpoint_address,
+        endpoint_address.port(),
         args.pairing_host,
         identity.sha256_fingerprint,
     )
@@ -89,6 +89,7 @@ pub async fn run(
     loop {
         let incoming = tokio::select! {
             _ = shutdown.cancelled() => break,
+            _ = sessions.join_next(), if !sessions.is_empty() => continue,
             incoming = endpoint.accept() => incoming,
         };
         let Some(incoming) = incoming else {
@@ -115,17 +116,10 @@ pub async fn run(
                 warn!(%error, "receiver session ended with an error");
             }
         });
-
-        // Reap finished sessions so their errors are observed and the set does
-        // not grow without bound over a long server lifetime.
-        while sessions.try_join_next().is_some() {}
     }
 
-    // Stopping the server closes every receiver connection; wait for the
-    // sessions to unwind so capture is joined before the endpoint goes idle.
-    sessions.shutdown().await;
-
     endpoint.close(VarInt::from_u32(0), b"server shutdown");
+    while sessions.join_next().await.is_some() {}
     endpoint.wait_idle().await;
     println!("Audio Stream Server stopped.");
     Ok(())

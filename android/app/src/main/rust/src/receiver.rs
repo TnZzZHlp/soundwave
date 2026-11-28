@@ -91,12 +91,12 @@ impl ReceiverPipeline {
         self.adaptation_cooldown_packets = self.cooldown_after_adjustment_packets;
     }
 
-    pub fn handle_packet(&mut self, packet: AudioPacket) -> bool {
-        self.state.add_received();
-        if packet.payload.len() != self.expected_packet_bytes {
-            return false;
-        }
+    pub fn accepts(&self, packet: &AudioPacket) -> bool {
+        packet.payload.len() == self.expected_packet_bytes
+    }
 
+    pub fn handle_packet(&mut self, packet: AudioPacket) {
+        self.state.add_received();
         let underruns = self.ring.underruns();
         let underrun_detected = underruns > self.last_underruns;
         self.last_underruns = underruns;
@@ -114,7 +114,6 @@ impl ReceiverPipeline {
         self.state
             .add_late(late_packets.saturating_sub(late_before));
         self.adjust_jitter_after_stutter(underrun_detected || late_packets > late_before);
-        true
     }
 
     fn adjust_jitter_after_stutter(&mut self, stutter_detected: bool) {

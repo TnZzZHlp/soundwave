@@ -1,5 +1,10 @@
 use gpui::{prelude::*, *};
-use qrcodegen::QrCode;
+use qrcodegen::{QrCode, QrCodeEcc};
+
+pub(super) fn encode(uri: &str) -> Result<QrCode, String> {
+    QrCode::encode_text(uri, QrCodeEcc::Medium)
+        .map_err(|error| format!("二维码生成失败：{error:?}"))
+}
 
 pub(super) fn render(matrix: QrCode) -> impl IntoElement {
     canvas(
