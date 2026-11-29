@@ -1,15 +1,16 @@
-use std::path::Path;
+use std::{mem::size_of, path::Path};
 
 use anyhow::Result;
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{HWND, LPARAM, POINT, WPARAM},
+        Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
         UI::WindowsAndMessaging::{
-            ICON_BIG, ICON_SMALL, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK,
-            MB_OKCANCEL, MessageBoxW, SW_HIDE, SW_RESTORE, SendMessageW, SetForegroundWindow,
-            ShowWindow, WM_SETICON,
+            HWND_TOPMOST, ICON_BIG, ICON_SMALL, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+            MessageBoxW, SW_HIDE, SW_RESTORE, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+            SetWindowPos, ShowWindow, WM_SETICON,
         },
     },
     core::{HSTRING, w},
@@ -35,9 +36,57 @@ pub(super) fn hide(window: &Window) {
 
 pub(super) fn show(window: &Window) {
     if let Ok(hwnd) = hwnd(window) {
-        let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+        show_hwnd(hwnd);
     }
+}
+
+pub(super) fn show_hwnd(hwnd: HWND) {
+    let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    let _ = unsafe { SetForegroundWindow(hwnd) };
+}
+
+pub(super) fn position_popup(window: &Window, anchor: POINT, width: f32, height: f32) {
+    let Ok(hwnd) = hwnd(window) else {
+        return;
+    };
+    let scale = window.scale_factor();
+    let phys_w = (width * scale).round() as i32;
+    let phys_h = (height * scale).round() as i32;
+    let margin = (8.0 * scale).round() as i32;
+
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let monitor = unsafe { MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST) };
+    let (x, y) = if unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        let work = info.rcWork;
+        let max_x = (work.right - phys_w - margin).max(work.left + margin);
+        let x = (anchor.x - phys_w / 2).clamp(work.left + margin, max_x);
+        let preferred_y = if anchor.y - phys_h - margin >= work.top {
+            anchor.y - phys_h - margin
+        } else {
+            anchor.y + margin
+        };
+        let max_y = (work.bottom - phys_h - margin).max(work.top + margin);
+        let y = preferred_y.clamp(work.top + margin, max_y);
+        (x, y)
+    } else {
+        (anchor.x - phys_w, anchor.y - phys_h)
+    };
+
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            phys_w,
+            phys_h,
+            SWP_SHOWWINDOW,
+        )
+    };
+    let _ = unsafe { SetForegroundWindow(hwnd) };
 }
 
 pub(super) fn set_hwnd_icons(hwnd: HWND, icons: &IconPair) {
@@ -62,19 +111,6 @@ pub(super) fn set_hwnd_icons(hwnd: HWND, icons: &IconPair) {
 pub(super) fn set_window_icons(window: &Window, icons: &IconPair) {
     if let Ok(hwnd) = hwnd(window) {
         set_hwnd_icons(hwnd, icons);
-    }
-}
-
-pub(super) fn confirm_calibration(window: &Window) -> bool {
-    unsafe {
-        MessageBoxW(
-            hwnd(window).ok(),
-            w!(
-                "是否逐档测量主设备及从设备，生成音量对应表？\n\n测试将覆盖完整系统音量范围，可能播放最大音量的测试音。请远离手机扬声器，不要佩戴耳机。请将麦克风固定在聆听位置，并关闭自动增益和音效增强。请断开耳机和外接音频输出设备。\n\n可以随时取消测量。结果仅写入编辑中的对应表，保存配置后才用于正式播放。系统媒体音量变化也会影响其他应用。"
-            ),
-            w!("校准相对响度"),
-            MB_OKCANCEL | MB_ICONWARNING,
-        ) == IDOK
     }
 }
 

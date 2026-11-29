@@ -1,7 +1,8 @@
-use std::{rc::Rc, sync::mpsc::Receiver, time::Duration};
+use std::{rc::Rc, time::Duration};
 
 use gpui::{prelude::*, *};
 use qrcodegen::QrCode;
+use tokio::sync::mpsc::Receiver;
 use windows::Win32::Foundation::HWND;
 
 use super::{
@@ -24,7 +25,7 @@ pub(super) struct Colors {
 }
 
 impl Colors {
-    fn for_window(window: &Window) -> Self {
+    pub(super) fn for_window(window: &Window) -> Self {
         let dark = matches!(
             window.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
@@ -55,8 +56,7 @@ impl Colors {
 
 pub(super) struct Dashboard {
     pub(super) controller: Controller,
-    pub(super) calibration_window:
-        Option<WindowHandle<super::calibration_window::CalibrationWindow>>,
+    pub(super) tray_menu: Option<WindowHandle<super::tray_menu::TrayMenu>>,
     pub(super) icons: Option<Rc<AppIcons>>,
     main_hwnd: Option<HWND>,
     last_audio_enabled: bool,
@@ -64,6 +64,7 @@ pub(super) struct Dashboard {
     pub colors: Colors,
     pub dragging: Option<SliderKind>,
     tray: Tray,
+    _commands: Task<()>,
     _poll: Task<()>,
 }
 
@@ -72,7 +73,7 @@ impl Dashboard {
         model: crate::application::state::ServerState,
         tray: Tray,
         icons: Option<Rc<AppIcons>>,
-        receiver: Receiver<Command>,
+        mut receiver: Receiver<Command>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -86,20 +87,26 @@ impl Dashboard {
             native::hide(window);
             false
         });
+        let commands = cx.spawn_in(window, async move |this, cx| {
+            while let Some(command) = receiver.recv().await {
+                let result = this.update_in(cx, |this, window, cx| {
+                    if matches!(command, Command::Show(_)) {
+                        native::show(window);
+                    }
+                    this.dispatch(command, window, cx);
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        });
         let poll = cx.spawn_in(window, async move |this, cx| {
             loop {
                 Timer::after(Duration::from_millis(100)).await;
-                let result = this.update_in(cx, |this, window, cx| {
-                    for command in receiver.try_iter().take(32) {
-                        if matches!(command, Command::Show(_)) {
-                            native::show(window);
-                        }
-                        this.dispatch(command, window, cx);
-                    }
+                let result = this.update_in(cx, |this, _, cx| {
                     this.controller.refresh();
-                    this.sync_icons(cx);
+                    this.sync_icons();
                     if this.controller.server.shutdown.is_cancelled() {
-                        this.controller.server.calibration.cancel();
                         cx.quit();
                         return false;
                     }
@@ -115,7 +122,7 @@ impl Dashboard {
         let last_audio_enabled = model.transmission.is_enabled();
         Self {
             controller: Controller::new(model),
-            calibration_window: None,
+            tray_menu: None,
             icons,
             main_hwnd,
             last_audio_enabled,
@@ -123,11 +130,19 @@ impl Dashboard {
             colors: Colors::for_window(window),
             dragging: None,
             tray,
+            _commands: commands,
             _poll: poll,
         }
     }
 
-    fn sync_icons(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn show_main(&mut self) {
+        self.dragging = None;
+        if let Some(hwnd) = self.main_hwnd {
+            native::show_hwnd(hwnd);
+        }
+    }
+
+    fn sync_icons(&mut self) {
         let enabled = self.controller.server.transmission.is_enabled();
         if enabled == self.last_audio_enabled {
             return;
@@ -139,18 +154,13 @@ impl Dashboard {
             if let Some(hwnd) = self.main_hwnd {
                 native::set_hwnd_icons(hwnd, pair);
             }
-            if let Some(handle) = self.calibration_window {
-                let _ = handle.update(cx, |_, cal_window, _| {
-                    native::set_window_icons(cal_window, pair);
-                });
-            }
         }
     }
 
     pub(super) fn dispatch(
         &mut self,
         command: Command,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match &command {
@@ -174,25 +184,15 @@ impl Dashboard {
                 }
                 return;
             }
-            Command::OpenCalibration => {
-                self.open_calibration(cx);
+            Command::OpenTrayMenu { x, y } => {
+                self.open_tray_menu(*x, *y, cx);
                 return;
             }
-            Command::CloseCalibration => {
-                self.controller.command(command);
-                if !self.controller.view().editing {
-                    self.calibration_window = None;
-                    window.remove_window();
-                }
-                cx.notify();
-                return;
-            }
-            Command::Calibrate if !native::confirm_calibration(window) => return,
             Command::Show(_) => self.dragging = None,
             _ => {}
         }
         self.controller.command(command);
-        self.sync_icons(cx);
+        self.sync_icons();
         cx.notify();
     }
 
@@ -264,157 +264,53 @@ impl Dashboard {
 
     fn receivers(&self, cx: &Context<Self>) -> Div {
         let c = &self.controller;
-        let view = c.view();
-        let profile = view.library.current();
-        let devices = c
-            .receivers
-            .iter()
-            .filter_map(|r| r.device.as_ref())
-            .collect::<Vec<_>>();
-        let available = profile.map_or_else(Vec::new, |p| p.available(&p.participating(&devices)));
-        let busy = view.editing || c.server.calibration.status().0;
-        let single = c.receivers.len() == 1;
         let mut panel = self
             .panel()
             .flex_1()
             .min_w_0()
-            .child(div().text_lg().child("主从设备"))
-            .child(self.button(
-                "open-calibration",
-                "校准与配置",
-                true,
-                Command::OpenCalibration,
-                cx,
-            ));
-        let mut profiles = div().flex().flex_wrap().gap_2();
-        for saved in &view.library.profiles {
-            profiles = profiles.child(
-                self.button(
-                    ("profile", saved.id),
-                    saved.name.clone(),
-                    !busy,
-                    Command::Profile(saved.id),
-                    cx,
-                )
-                .when(view.library.active == Some(saved.id), |el| {
-                    el.border_color(self.colors.accent)
-                }),
-            );
-        }
-        panel = panel.child(profiles);
-        if profile.is_none() && !single {
-            panel = panel.child("请打开校准窗口，指定主设备并保存音量对应关系。");
-        }
+            .child(div().text_lg().child("接收设备"));
         for receiver in &c.receivers {
             let Some(device) = &receiver.device else {
                 panel = panel.child(format!("{}：等待设备状态", receiver.peer));
                 continue;
             };
-            let master = profile.is_some_and(|p| p.master.id == device.device_id);
-            let master_ready = profile.is_some_and(|p| p.master.matches(device));
-            let follower =
-                profile.and_then(|p| p.followers.iter().find(|f| f.device.id == device.device_id));
-            let direct = single && receiver.direct;
-            let role = if direct {
-                "单设备直通"
-            } else if single {
-                "设备不可用"
-            } else if master {
-                "主设备"
-            } else if follower.is_some_and(|f| !f.mapping.is_empty() && f.device.matches(device)) {
-                "从设备"
-            } else if follower.is_some() {
-                "从设备，未校准或当前不可用"
+            let value = c.volume(receiver);
+            let enabled = !device.fixed && !device.failed;
+            let header = if device.fixed {
+                format!("{} · 音量固定", device.name)
+            } else if device.failed {
+                format!("{} · 无法调整音量", device.name)
             } else {
-                "未校准，等待校准配置"
-            };
-            let value = if direct {
-                device.volume
-            } else if master {
-                profile.map_or(device.volume, |p| p.volume)
-            } else {
-                device.volume
+                format!("{} · 音量 {}/{}", device.name, value, device.maximum)
             };
             let row = div()
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(format!(
-                    "{} · {} · 实际 {}/{}",
-                    device.name, role, device.volume, device.maximum
-                ))
+                .child(header)
                 .child(self.slider(
                     ("device-volume", receiver.id),
-                    if master && !direct {
-                        SliderKind::MasterPosition
-                    } else {
-                        SliderKind::Device(receiver.id)
-                    },
-                    if master && !direct {
-                        available
-                            .iter()
-                            .position(|index| *index == value)
-                            .unwrap_or(0) as u16
-                    } else {
-                        value
-                    },
-                    if master && !direct {
-                        (0, available.len().saturating_sub(1) as u16)
-                    } else {
-                        (device.minimum, device.maximum)
-                    },
-                    if direct {
-                        !device.fixed && !device.failed
-                    } else {
-                        master_ready && !busy && !available.is_empty()
-                    },
+                    SliderKind::Device(receiver.id),
+                    value,
+                    (device.minimum, device.maximum),
+                    enabled,
                     cx,
                 ));
             panel = panel.child(row);
         }
         if c.receivers.is_empty() {
             panel = panel.child("等待 Android 设备连接");
-        }
-        if let Some(profile) = profile {
-            if !single
-                && !c
-                    .receivers
-                    .iter()
-                    .any(|r| r.device.as_ref().is_some_and(|d| profile.master.matches(d)))
-            {
-                panel = panel.child(format!("主设备 {} 未就绪，整组暂停", profile.master.name));
-            }
-            if !single {
-                let available = available
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                panel = panel.child(div().text_color(self.colors.muted).child(
-                    if available.is_empty() {
-                        "无共同校准档位，整组暂停".to_owned()
-                    } else {
-                        format!("主设备可用档位：{available}")
-                    },
-                ));
-            }
-        }
-        if single {
+        } else {
             panel = panel.child(
                 div()
                     .text_color(self.colors.muted)
-                    .child("单设备连接时直接播放，按手机系统媒体音量输出。"),
+                    .child("每个设备的音量均独立调节，按听感自行调整即可。"),
             );
         }
-        panel.child(
-            div()
-                .text_color(self.colors.muted)
-                .child(if view.message.is_empty() {
-                    c.notice.clone()
-                } else {
-                    view.message
-                }),
-        )
+        if !c.notice.is_empty() {
+            panel = panel.child(div().text_color(self.colors.muted).child(c.notice.clone()));
+        }
+        panel
     }
 
     fn information(&self, cx: &Context<Self>) -> Div {
@@ -457,7 +353,9 @@ impl Dashboard {
 
     fn settings(&self) -> Div {
         let info = &self.controller.server.info;
-        self.panel().flex_1().min_w_0()
+        self.panel()
+            .flex_1()
+            .min_w_0()
             .child(div().text_lg().child("启动设置"))
             .child(format!("绑定地址：{}", info.bind))
             .child(format!("身份文件目录：{}", info.identity_dir.display()))
@@ -466,9 +364,24 @@ impl Dashboard {
                 Err(error) => format!("无法配对：{error}"),
             })
             .child("Soundwave 采集 Windows 默认输出设备的音频。")
-            .child(div().text_sm().text_color(self.colors.muted).child("如需修改启动设置，请退出程序，再使用以下参数启动："))
-            .child(div().font_family("Consolas").text_sm().child("audio-stream-server\n  --bind <地址>\n  --identity-dir <目录>\n  --pairing-host <IPv4>"))
-            .child(div().text_sm().text_color(self.colors.muted).child("使用 --pairing-host 指定用于配对的局域网网卡地址。"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(self.colors.muted)
+                    .child("如需修改启动设置，请退出程序，再使用以下参数启动："),
+            )
+            .child(
+                div()
+                    .font_family("Consolas")
+                    .text_sm()
+                    .child("audio-stream-server\n  --bind <地址>\n  --identity-dir <目录>\n  --pairing-host <IPv4>"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(self.colors.muted)
+                    .child("使用 --pairing-host 指定用于配对的局域网网卡地址。"),
+            )
     }
 }
 
@@ -477,16 +390,12 @@ impl Render for Dashboard {
         self.colors = Colors::for_window(window);
         let c = &self.controller;
         let enabled = c.server.transmission.is_enabled();
-        let busy = c.server.calibration.status().0;
-        let status = if busy {
-            "正在播放校准音".to_owned()
-        } else if !enabled {
-            "音频已暂停".into()
+        let status = if !enabled {
+            "音频已暂停".to_owned()
         } else if c.receivers.is_empty() {
-            "等待连接".into()
+            "等待连接".to_owned()
         } else {
-            let playing = c.receivers.iter().filter(|r| r.playing).count();
-            format!("{} 台已连接，{playing} 台正在播放", c.receivers.len())
+            format!("{} 台已连接，正在播放", c.receivers.len())
         };
         let content = match c.page {
             Page::Receivers => self.receivers(cx),
@@ -542,7 +451,7 @@ impl Render for Dashboard {
                                 } else {
                                     "启用音频"
                                 },
-                                !busy,
+                                true,
                                 Command::Toggle,
                                 cx,
                             ))
@@ -582,7 +491,7 @@ impl Render for Dashboard {
                 div()
                     .text_xs()
                     .text_color(self.colors.muted)
-                    .child("关闭窗口后仍在托盘运行。右键单击托盘图标可重新打开主窗口。"),
+                    .child("关闭窗口后仍在托盘运行。左键单击托盘图标可暂停或启用音频，右键单击可调节设备音量或打开主窗口。"),
             )
     }
 }

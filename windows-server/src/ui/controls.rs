@@ -7,16 +7,12 @@ use super::{dashboard::Dashboard, model::Command};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SliderKind {
     Device(u64),
-    MasterPosition,
-    MasterPoint,
 }
 
 impl SliderKind {
     fn command(self, value: u16) -> Command {
         match self {
             Self::Device(id) => Command::DeviceVolume(id, value),
-            Self::MasterPosition => Command::MasterPosition(value),
-            Self::MasterPoint => Command::MasterPoint(value),
         }
     }
 }

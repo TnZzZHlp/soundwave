@@ -1,6 +1,7 @@
-use std::{cell::RefCell, mem::size_of, rc::Rc, sync::mpsc::SyncSender};
+use std::{cell::RefCell, mem::size_of, rc::Rc};
 
 use anyhow::{Context, Result};
+use tokio::sync::mpsc::Sender;
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
@@ -12,26 +13,24 @@ use windows::{
                 Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-                DestroyWindow, GetCursorPos, HICON, IDI_APPLICATION, LoadIconW, MF_SEPARATOR,
-                MF_STRING, PostMessageW, RegisterClassW, RegisterWindowMessageW,
-                SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-                WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-                WNDCLASSW, WS_OVERLAPPED,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HICON,
+                IDI_APPLICATION, LoadIconW, RegisterClassW, RegisterWindowMessageW,
+                WINDOW_EX_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+                WS_OVERLAPPED,
             },
         },
     },
-    core::{HSTRING, w},
+    core::w,
 };
 
-use super::model::{Command, Page};
+use super::model::Command;
 use crate::{audio::transmission::AudioTransmissionGate, icon::AppIcons};
 
 const CALLBACK: u32 = WM_APP + 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 
 struct State {
-    sender: SyncSender<Command>,
+    sender: Sender<Command>,
     transmission: AudioTransmissionGate,
     icons: Option<(HICON, HICON)>,
     taskbar_created: u32,
@@ -49,7 +48,7 @@ pub(super) struct Tray {
 
 impl Tray {
     pub fn new(
-        sender: SyncSender<Command>,
+        sender: Sender<Command>,
         transmission: AudioTransmissionGate,
         icons: Option<Rc<AppIcons>>,
     ) -> Result<Self> {
@@ -209,66 +208,10 @@ fn send(command: Command) {
     });
 }
 
-fn menu(hwnd: HWND, anchor: Option<POINT>) -> Result<()> {
-    let enabled = STATE.with(|state| {
-        state
-            .borrow()
-            .as_ref()
-            .is_some_and(|state| state.transmission.is_enabled())
-    });
-    let point = if let Some(anchor) = anchor {
-        anchor
-    } else {
-        let mut point = POINT::default();
-        unsafe { GetCursorPos(&mut point) }?;
-        point
-    };
-    let toggle_label = if enabled {
-        "暂停音频"
-    } else {
-        "启用音频"
-    };
-    let menu = unsafe { CreatePopupMenu() }?;
-    let result = (|| -> Result<()> {
-        for (id, label) in [
-            (1, toggle_label),
-            (2, "显示主窗口"),
-            (3, "服务信息"),
-            (4, "设置"),
-        ] {
-            unsafe { AppendMenuW(menu, MF_STRING, id, &HSTRING::from(label)) }?;
-        }
-        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, w!("")) }?;
-        unsafe { AppendMenuW(menu, MF_STRING, 5, w!("退出")) }?;
-        let _ = unsafe { SetForegroundWindow(hwnd) };
-        let id = unsafe {
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
-                None,
-                hwnd,
-                None,
-            )
-        }
-        .0;
-        let command = match id {
-            1 => Some(Command::Toggle),
-            2 => Some(Command::Show(Page::Receivers)),
-            3 => Some(Command::Show(Page::Information)),
-            4 => Some(Command::Show(Page::Settings)),
-            5 => Some(Command::Exit),
-            _ => None,
-        };
-        if let Some(command) = command {
-            send(command);
-        }
-        Ok(())
-    })();
-    let _ = unsafe { DestroyMenu(menu) };
-    let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
-    result
+fn cursor_pos() -> POINT {
+    let mut point = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut point) };
+    point
 }
 
 unsafe extern "system" fn window_proc(
@@ -293,13 +236,21 @@ unsafe extern "system" fn window_proc(
         match (version_4, lparam.0 as u32 & 0xffff) {
             (_, WM_LBUTTONUP) | (true, NIN_KEYSELECT) => send(Command::Toggle),
             (true, WM_CONTEXTMENU) | (false, WM_RBUTTONUP) => {
-                let anchor = version_4.then_some(POINT {
-                    x: i32::from(wparam.0 as i16),
-                    y: i32::from((wparam.0 >> 16) as i16),
+                let point = if version_4 {
+                    let x = i32::from(wparam.0 as i16);
+                    let y = i32::from((wparam.0 >> 16) as i16);
+                    if x != 0 || y != 0 {
+                        POINT { x, y }
+                    } else {
+                        cursor_pos()
+                    }
+                } else {
+                    cursor_pos()
+                };
+                send(Command::OpenTrayMenu {
+                    x: point.x,
+                    y: point.y,
                 });
-                if let Err(error) = menu(hwnd, anchor) {
-                    tracing::warn!(%error, "could not open tray menu");
-                }
             }
             _ => {}
         }
