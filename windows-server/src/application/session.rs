@@ -1,4 +1,4 @@
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 use anyhow::Context;
 use audio_stream_transport::CONTROL_TIMEOUT;
@@ -54,14 +54,14 @@ pub async fn run(
         }
     };
 
-    let counters = Arc::new(StreamCounters::default());
+    let mut counters = StreamCounters::default();
     let result = serve(
         &connection,
         &registry,
         session_stop,
         handshake,
         (blocks, capture_stop),
-        counters.clone(),
+        &mut counters,
         transmission,
     )
     .await;
@@ -70,15 +70,15 @@ pub async fn run(
 
     info!(
         peer = %peer,
-        packets = counters.packets_sent.load(Ordering::Relaxed),
-        network_dropped = counters.packets_dropped.load(Ordering::Relaxed),
+        packets = counters.packets_sent,
+        network_dropped = counters.packets_dropped,
+        blocks_skipped = counters.blocks_skipped,
         capture_dropped = hub.dropped_blocks(),
         "receiver stream stopped"
     );
     println!(
         "Client disconnected. Packets: {}  Dropped: {}",
-        counters.packets_sent.load(Ordering::Relaxed),
-        counters.packets_dropped.load(Ordering::Relaxed),
+        counters.packets_sent, counters.packets_dropped,
     );
     result
 }
@@ -89,7 +89,7 @@ async fn serve(
     stop: CancellationToken,
     handshake: Handshake,
     (blocks, capture_stop): (broadcast::Receiver<Arc<PcmBlock>>, CancellationToken),
-    counters: Arc<StreamCounters>,
+    counters: &mut StreamCounters,
     transmission: AudioTransmissionGate,
 ) -> anyhow::Result<()> {
     let Handshake {

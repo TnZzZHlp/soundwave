@@ -34,5 +34,5 @@ object NativeBridge {
     external fun nativeGetLatePackets(): Long
     external fun nativeGetUnderruns(): Long
     external fun nativeGetLastError(): String
-    external fun nativeReadPcm(session: Long, output: ShortArray): Int
+    external fun nativeReadPcmDirect(session: Long, output: java.nio.ByteBuffer, playbackRequestOut: LongArray): Int
 }

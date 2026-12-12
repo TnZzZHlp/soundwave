@@ -29,18 +29,11 @@ impl DatagramSender {
     }
 
     pub fn send(&self, packet: &AudioPacket) -> Result<(), TransportError> {
-        let encoded = packet.encode();
-        let allowed = self
-            .connection
-            .max_datagram_size()
-            .ok_or(TransportError::DatagramUnsupported)?;
+        self.send_encoded(packet.encode())
+    }
+
+    pub fn send_encoded(&self, encoded: Bytes) -> Result<(), TransportError> {
         let actual = encoded.len();
-        if actual > allowed {
-            return Err(TransportError::DatagramTooLarge {
-                actual,
-                maximum: allowed,
-            });
-        }
         self.connection
             .send_datagram(encoded)
             .map_err(|error| match error {
@@ -69,6 +62,6 @@ impl DatagramReceiver {
             .read_datagram()
             .await
             .map_err(TransportError::from)?;
-        AudioPacket::decode(encoded).map_err(|error| TransportError::Quinn(error.to_string()))
+        AudioPacket::decode_bytes(encoded).map_err(|error| TransportError::Quinn(error.to_string()))
     }
 }

@@ -192,7 +192,7 @@ impl Dashboard {
                     this.tray_menu = None;
                     this.controller.page = Page::Receivers;
                     window.remove_window();
-                    this.show_main();
+                    this.show_main(cx);
                     cx.notify();
                 },
                 cx,

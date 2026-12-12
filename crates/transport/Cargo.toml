@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
 
 [dependencies]
 audio-stream-protocol = { path = "../protocol" }
@@ -14,3 +15,6 @@ rustls.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -98,8 +98,13 @@ async fn connected_loop(
     let playback = Arc::new(PlaybackSession::new());
     let mut pipeline = ReceiverPipeline::new(stream, playback.ring.clone(), state.clone())?;
     let datagrams = DatagramReceiver::new(connection.clone())?;
-    let mut media = MediaState::new(Instant::now());
-    let mut control_deadline = Instant::now() + CONTROL_TIMEOUT;
+    let now = Instant::now();
+    let mut media = MediaState::new(now);
+    let control_timeout = tokio::time::sleep_until(now + CONTROL_TIMEOUT);
+    let media_timeout = tokio::time::sleep_until(media.media_deadline.unwrap());
+    let closed = connection.closed();
+    let report_ready = playback.device.report_ready.notified();
+    tokio::pin!(control_timeout, media_timeout, closed, report_ready);
     state.begin_playback(playback.clone());
 
     let mut device_tick = tokio::time::interval(Duration::from_millis(250));
@@ -108,23 +113,31 @@ async fn connected_loop(
     loop {
         tokio::select! {
             _ = device_tick.tick() => {
+                state.set_rtt_ms(
+                    u64::try_from(connection.rtt().as_millis()).unwrap_or(u64::MAX),
+                );
                 let active = playback.device.tone_active();
                 if active != tone_was_active {
                     tone_was_active = active;
                     state.notify_changed();
                 }
             }
-            () = playback.device.report_ready.notified() => {
+            () = &mut report_ready => {
+                report_ready.set(playback.device.report_ready.notified());
                 while let Some(report) = playback.device.take_report() {
                     writer.send(&report).await?;
                 }
             }
-            _ = connection.closed() => return Ok(()),
-            () = wait_until(Some(control_deadline)) => {
+            _ = &mut closed => return Ok(()),
+            () = &mut control_timeout => {
                 return Err(audio_stream_transport::TransportError::ControlTimeout.into());
             }
-            () = wait_until(media.media_deadline) => {
-                return Err(ClientError::Runtime("audio datagrams stopped arriving".into()));
+            () = &mut media_timeout, if media.media_deadline.is_some() => {
+                let deadline = media.media_deadline.unwrap();
+                if deadline <= Instant::now() {
+                    return Err(ClientError::Runtime("audio datagrams stopped arriving".into()));
+                }
+                media_timeout.as_mut().reset(deadline);
             }
             () = wait_until(media.idle_deadline) => {
                 media.idle_deadline = None;
@@ -141,16 +154,13 @@ async fn connected_loop(
                     PacketAction::Play => {}
                     PacketAction::Resume(boundary) => pipeline.resume(boundary),
                 }
-                state.set_rtt_ms(
-                    u64::try_from(connection.rtt().as_millis()).unwrap_or(u64::MAX),
-                );
                 pipeline.handle_packet(packet);
                 if !media.has_idle_boundary() {
                     state.set_audio_active(&playback, true);
                 }
             }
             message = reader.receive() => {
-                control_deadline = Instant::now() + CONTROL_TIMEOUT;
+                control_timeout.as_mut().reset(Instant::now() + CONTROL_TIMEOUT);
                 match message? {
                     ControlMessage::Stop => return Ok(()),
                     ControlMessage::AudioIdle { next_sequence } => media.idle(next_sequence, Instant::now()),

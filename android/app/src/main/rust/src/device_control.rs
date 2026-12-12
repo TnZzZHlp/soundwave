@@ -28,6 +28,8 @@ pub struct DeviceControl {
     commands: Mutex<VecDeque<PendingCommand>>,
     reports: Mutex<VecDeque<ControlMessage>>,
     tone: Mutex<Tone>,
+    tone_token: AtomicU64,
+    tone_active: AtomicBool,
     position: AtomicU64,
     speaker: AtomicBool,
     pub report_ready: Notify,
@@ -104,6 +106,17 @@ impl DeviceControl {
             .pop_front()
     }
 
+    fn publish_tone(&self, tone: &Tone) {
+        let active = tone.until.is_some();
+        let token = if active || !tone.responded {
+            tone.token
+        } else {
+            0
+        };
+        self.tone_active.store(active, Ordering::Release);
+        self.tone_token.store(token, Ordering::Release);
+    }
+
     pub fn request_tone(&self, request_id: u32, enabled: bool) {
         let allowed = !enabled || self.speaker.load(Ordering::Acquire);
         {
@@ -114,8 +127,9 @@ impl DeviceControl {
             tone.token = (u64::from(request_id) << 1) | u64::from(enabled);
             tone.until = (enabled && allowed).then(|| Instant::now() + Duration::from_secs(5));
             tone.responded = request_id == 0 || !allowed;
+            self.position.store(0, Ordering::Relaxed);
+            self.publish_tone(&tone);
         }
-        self.position.store(0, Ordering::Relaxed);
         if !allowed && request_id != 0 {
             self.push_report(ControlMessage::ToneState {
                 request_id,
@@ -139,6 +153,8 @@ impl DeviceControl {
             let request_id = (tone.token >> 1) as u32;
             tone.token &= !1;
             tone.responded |= was_active;
+            self.position.store(0, Ordering::Relaxed);
+            self.publish_tone(&tone);
             (was_active && request_id != 0).then_some(request_id)
         };
         if let Some(request_id) = failed {
@@ -148,7 +164,6 @@ impl DeviceControl {
                 failed: true,
             });
         }
-        self.position.store(0, Ordering::Relaxed);
     }
 
     fn expire_tone(&self, now: Instant) {
@@ -162,6 +177,7 @@ impl DeviceControl {
                 let request_id = (tone.token >> 1) as u32;
                 tone.token &= !1;
                 tone.responded = true;
+                self.publish_tone(&tone);
                 (request_id != 0).then_some(request_id)
             } else {
                 None
@@ -177,11 +193,11 @@ impl DeviceControl {
     }
 
     pub fn playback_request(&self) -> u64 {
+        if self.tone_token.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         self.expire_tone(Instant::now());
-        self.tone
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .token
+        self.tone_token.load(Ordering::Acquire)
     }
 
     pub fn report_playback(&self, token: u64, playing: bool) {
@@ -189,7 +205,7 @@ impl DeviceControl {
         if token >> 1 == 0 {
             return;
         }
-        let report = {
+        let (playing, failed) = {
             let mut tone = self
                 .tone
                 .lock()
@@ -199,13 +215,13 @@ impl DeviceControl {
             }
             let enabled = token & 1 != 0;
             let active = tone.until.is_some_and(|until| Instant::now() < until);
-            if enabled && playing && active && !tone.responded {
+            let report = if enabled && playing && active && !tone.responded {
                 tone.until = Some(Instant::now() + Duration::from_secs(5));
                 tone.responded = true;
-                Some((true, false))
+                (true, false)
             } else if !enabled && !playing && !tone.responded {
                 tone.responded = true;
-                Some((false, false))
+                (false, false)
             } else if enabled
                 && !playing
                 && !active
@@ -213,27 +229,26 @@ impl DeviceControl {
             {
                 tone.token &= !1;
                 tone.responded = true;
-                Some((false, true))
+                (false, true)
             } else {
-                None
-            }
+                return;
+            };
+            self.publish_tone(&tone);
+            report
         };
-        if let Some((playing, failed)) = report {
-            self.push_report(ControlMessage::ToneState {
-                request_id: (token >> 1) as u32,
-                playing,
-                failed,
-            });
-        }
+        self.push_report(ControlMessage::ToneState {
+            request_id: (token >> 1) as u32,
+            playing,
+            failed,
+        });
     }
 
     pub fn tone_active(&self) -> bool {
+        if !self.tone_active.load(Ordering::Acquire) {
+            return false;
+        }
         self.expire_tone(Instant::now());
-        self.tone
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .until
-            .is_some_and(|until| Instant::now() < until)
+        self.tone_active.load(Ordering::Acquire)
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -270,6 +285,8 @@ mod tests {
         control.report_playback(13, true);
         assert!(control.take_report().is_none());
         control.report_playback(15, true);
+        assert_eq!(control.playback_request(), 15);
+        assert!(control.tone_active());
         assert_eq!(
             control.take_report(),
             Some(ControlMessage::ToneState {
@@ -279,9 +296,12 @@ mod tests {
             })
         );
         control.request_tone(8, false);
+        assert_eq!(control.playback_request(), 16);
+        assert!(!control.tone_active());
         control.report_playback(15, false);
         assert!(control.take_report().is_none());
         control.report_playback(16, false);
+        assert_eq!(control.playback_request(), 0);
         assert_eq!(
             control.take_report(),
             Some(ControlMessage::ToneState {

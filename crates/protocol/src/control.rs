@@ -100,6 +100,12 @@ impl ControlMessage {
         postcard::to_allocvec(self).map_err(ControlError::Encode)
     }
 
+    pub fn encode_into(&self, output: &mut Vec<u8>) -> Result<(), ControlError> {
+        postcard::to_io(self, output)
+            .map(|_| ())
+            .map_err(ControlError::Encode)
+    }
+
     pub fn decode(encoded: &[u8]) -> Result<Self, ControlError> {
         postcard::from_bytes(encoded).map_err(ControlError::Decode)
     }

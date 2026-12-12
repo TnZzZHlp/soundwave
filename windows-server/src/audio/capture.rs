@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Write},
+    io::{self, BufWriter, Write},
     path::Path,
     sync::{
         Arc,
@@ -78,16 +78,18 @@ pub fn record_to_pcm(path: &Path, duration: Duration) -> Result<(), AudioError> 
         dropped,
         AudioTransmissionGate::enabled(),
     )?;
-    let mut output = File::create(path)?;
+    let mut output = BufWriter::new(File::create(path)?);
+    let mut pcm = [[0_u8; 2]; PcmBlock::SAMPLE_COUNT];
     let deadline = Instant::now() + duration;
 
     while Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(remaining.min(Duration::from_millis(250))) {
             Ok(block) => {
-                for sample in block.samples {
-                    output.write_all(&sample.to_le_bytes())?;
+                for (bytes, sample) in pcm.iter_mut().zip(&block.samples) {
+                    *bytes = sample.to_le_bytes();
                 }
+                output.write_all(pcm.as_flattened())?;
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -142,7 +144,6 @@ fn capture_loop(
         audio_client.get_bufferframecount()? as usize * TARGET_FLOAT_BYTES_PER_FRAME;
 
     let mut raw = vec![0_u8; max_buffer_bytes.max(TARGET_FLOAT_BYTES_PER_FRAME)];
-    let mut converted = Vec::with_capacity(raw.len() / std::mem::size_of::<f32>());
     let mut assembler = BlockAssembler::default();
     audio_client.start_stream()?;
     let mut next_device_check = Instant::now() + Duration::from_secs(3);
@@ -155,7 +156,7 @@ fn capture_loop(
         if !transmission.is_enabled() {
             audio_client.stop_stream()?;
             audio_client.reset_stream()?;
-            assembler.filled = 0;
+            assembler.reset_block();
             while eviction_receiver.try_recv().is_ok() {}
             transmission.wait_until_enabled(&stop);
             if stop.is_cancelled() {
@@ -180,18 +181,21 @@ fn capture_loop(
             }
 
             let byte_len = next_frames as usize * TARGET_FLOAT_BYTES_PER_FRAME;
-            raw.resize(byte_len, 0);
-            let (frames_read, flags) = capture_client.read_from_device(&mut raw)?;
+            if raw.len() < byte_len {
+                raw.resize(byte_len, 0);
+            }
+            let (frames_read, flags) = capture_client.read_from_device(&mut raw[..byte_len])?;
             let sample_count = frames_read as usize * TARGET_CHANNELS;
 
             if flags.silent {
                 assembler.push_silence(sample_count, &sender, &eviction_receiver, &dropped_blocks);
             } else {
-                f32_le_to_i16(
-                    &raw[..frames_read as usize * TARGET_FLOAT_BYTES_PER_FRAME],
-                    &mut converted,
-                )?;
-                assembler.push_samples(&converted, &sender, &eviction_receiver, &dropped_blocks);
+                let bytes = &raw[..frames_read as usize * TARGET_FLOAT_BYTES_PER_FRAME];
+                let (samples, remainder) = bytes.as_chunks::<4>();
+                if !remainder.is_empty() {
+                    return Err(AudioError::InvalidCaptureBytes(bytes.len()));
+                }
+                assembler.push_samples(samples, &sender, &eviction_receiver, &dropped_blocks);
             }
         }
 
@@ -223,6 +227,7 @@ fn capture_loop(
 struct BlockAssembler {
     timestamp: u64,
     filled: usize,
+    is_silent: bool,
     samples: [i16; PcmBlock::SAMPLE_COUNT],
 }
 
@@ -231,57 +236,72 @@ impl Default for BlockAssembler {
         Self {
             timestamp: 0,
             filled: 0,
+            is_silent: true,
             samples: [0; PcmBlock::SAMPLE_COUNT],
         }
     }
 }
 
 impl BlockAssembler {
+    fn reset_block(&mut self) {
+        self.filled = 0;
+        self.is_silent = true;
+    }
+
     fn push_silence(
         &mut self,
-        count: usize,
+        mut count: usize,
         sender: &Sender<PcmBlock>,
         eviction_receiver: &Receiver<PcmBlock>,
         dropped_blocks: &AtomicU64,
     ) {
-        for _ in 0..count {
-            self.push_one(0, sender, eviction_receiver, dropped_blocks);
+        while count > 0 {
+            let len = count.min(PcmBlock::SAMPLE_COUNT - self.filled);
+            self.samples[self.filled..self.filled + len].fill(0);
+            self.advance(len, sender, eviction_receiver, dropped_blocks);
+            count -= len;
         }
     }
 
     fn push_samples(
         &mut self,
-        samples: &[i16],
+        mut samples: &[[u8; 4]],
         sender: &Sender<PcmBlock>,
         eviction_receiver: &Receiver<PcmBlock>,
         dropped_blocks: &AtomicU64,
     ) {
-        for &sample in samples {
-            self.push_one(sample, sender, eviction_receiver, dropped_blocks);
+        while !samples.is_empty() {
+            let len = samples.len().min(PcmBlock::SAMPLE_COUNT - self.filled);
+            let (chunk, rest) = samples.split_at(len);
+            let output = &mut self.samples[self.filled..self.filled + len];
+            f32_le_to_i16(chunk, output);
+            self.is_silent = self.is_silent && output.iter().all(|&sample| sample == 0);
+            self.advance(len, sender, eviction_receiver, dropped_blocks);
+            samples = rest;
         }
     }
 
-    fn push_one(
+    fn advance(
         &mut self,
-        sample: i16,
+        len: usize,
         sender: &Sender<PcmBlock>,
         eviction_receiver: &Receiver<PcmBlock>,
         dropped_blocks: &AtomicU64,
     ) {
-        self.samples[self.filled] = sample;
-        self.filled += 1;
+        self.filled += len;
         if self.filled != PcmBlock::SAMPLE_COUNT {
             return;
         }
 
         let block = PcmBlock {
             timestamp: self.timestamp,
-            samples: std::mem::replace(&mut self.samples, [0; PcmBlock::SAMPLE_COUNT]),
+            is_silent: self.is_silent,
+            samples: self.samples,
         };
         self.timestamp = self
             .timestamp
             .wrapping_add((PcmBlock::SAMPLE_COUNT / TARGET_CHANNELS) as u64);
-        self.filled = 0;
+        self.reset_block();
         enqueue_latest(sender, eviction_receiver, block, dropped_blocks);
     }
 }

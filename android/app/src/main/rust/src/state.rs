@@ -132,7 +132,8 @@ impl SharedState {
     }
 
     pub fn set_audio_active(&self, playback: &PlaybackSession, active: bool) {
-        if playback.audio_active.swap(active, Ordering::AcqRel) != active {
+        if playback.audio_active.load(Ordering::Relaxed) != active {
+            playback.audio_active.store(active, Ordering::Release);
             self.notify_changed();
         }
     }
@@ -202,8 +203,8 @@ impl SharedState {
         self.jitter_buffer_ms.load(Ordering::Relaxed)
     }
 
-    pub fn add_received(&self) {
-        self.received_packets.fetch_add(1, Ordering::Relaxed);
+    pub fn set_received_packets(&self, count: u64) {
+        self.received_packets.store(count, Ordering::Relaxed);
     }
 
     pub fn add_lost(&self, count: u64) {

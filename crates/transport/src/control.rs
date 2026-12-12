@@ -14,6 +14,7 @@ const LENGTH_BYTES: usize = 2;
 /// Length-delimited postcard writer over a reliable QUIC stream.
 pub struct ControlWriter {
     stream: SendStream,
+    scratch: Vec<u8>,
 }
 
 /// Length-delimited postcard reader over a reliable QUIC stream.
@@ -25,7 +26,10 @@ pub struct ControlReader {
 
 impl ControlWriter {
     pub const fn new(stream: SendStream) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            scratch: Vec::new(),
+        }
     }
 
     pub async fn send(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
@@ -35,26 +39,22 @@ impl ControlWriter {
     }
 
     async fn send_frame(&mut self, message: &ControlMessage) -> Result<(), TransportError> {
-        let encoded = message
-            .encode()
+        self.scratch.clear();
+        self.scratch.extend_from_slice(&[0; LENGTH_BYTES]);
+        message
+            .encode_into(&mut self.scratch)
             .map_err(|error| TransportError::Quinn(error.to_string()))?;
-        if encoded.len() > MAX_CONTROL_MESSAGE_BYTES {
+        let actual = self.scratch.len() - LENGTH_BYTES;
+        if actual > MAX_CONTROL_MESSAGE_BYTES {
             return Err(TransportError::ControlMessageTooLarge {
-                actual: encoded.len(),
+                actual,
                 maximum: MAX_CONTROL_MESSAGE_BYTES,
             });
         }
-        let length =
-            u16::try_from(encoded.len()).map_err(|_| TransportError::ControlMessageTooLarge {
-                actual: encoded.len(),
-                maximum: MAX_CONTROL_MESSAGE_BYTES,
-            })?;
+        let length = u16::try_from(actual).expect("control message limit fits in u16");
+        self.scratch[..LENGTH_BYTES].copy_from_slice(&length.to_be_bytes());
         self.stream
-            .write_all(&length.to_be_bytes())
-            .await
-            .map_err(|error| TransportError::Quinn(error.to_string()))?;
-        self.stream
-            .write_all(&encoded)
+            .write_all(&self.scratch)
             .await
             .map_err(|error| TransportError::Quinn(error.to_string()))?;
         self.stream

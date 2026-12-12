@@ -6,6 +6,8 @@ import android.media.AudioTrack
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.max
 
 internal class AudioTrackPlayback(
@@ -85,20 +87,27 @@ internal class AudioTrackPlayback(
     }
 
     private fun writePcm(track: AudioTrack) {
-        val output = ShortArray(CHUNK_FRAMES * CHANNELS)
+        val chunkBytes = CHUNK_FRAMES * CHANNELS * 2
+        val buffer = ByteBuffer.allocateDirect(chunkBytes).order(ByteOrder.nativeOrder())
+        val requestOut = LongArray(1)
         var playing = false
         var playbackRequest = 0L
-        while (shouldContinue()) {
-            val request = NativeBridge.nativeGetPlaybackRequest(session)
-            if (request != playbackRequest) {
+        while (running) {
+            val available = NativeBridge.nativeReadPcmDirect(session, buffer, requestOut)
+            if (available == -1) return
+            if (available == -2) continue
+            val request = requestOut[0]
+            val requestChanged = request != playbackRequest
+            if (requestChanged) {
                 if (playing) track.pause()
                 track.flush()
                 playing = false
                 playbackRequest = request
-                if (request != 0L && request and 1L == 0L) NativeBridge.nativeReportPlayback(session, request, false)
+                if (request != 0L && request and 1L == 0L) {
+                    NativeBridge.nativeReportPlayback(session, request, false)
+                    continue
+                }
             }
-            val available = NativeBridge.nativeReadPcm(session, output)
-            if (NativeBridge.nativeGetPlaybackRequest(session) != request) continue
             if (available == 0) {
                 if (request != 0L) {
                     if (playing) {
@@ -118,25 +127,26 @@ internal class AudioTrackPlayback(
                 // transient rebuffering so we avoid pause/flush/play hardware restarts.
             }
 
-            var offset = 0
+            buffer.clear()
             var lastWrite = SystemClock.elapsedRealtime()
-            while (offset < output.size && shouldContinue()) {
-                if (NativeBridge.nativeGetPlaybackRequest(session) != request) break
-                val written = track.write(output, offset, output.size - offset, AudioTrack.WRITE_NON_BLOCKING)
+            var verifyRequest = requestChanged || request != 0L
+            while (running && buffer.hasRemaining()) {
+                if (verifyRequest && NativeBridge.nativeGetPlaybackRequest(session) != request) break
+                val written = track.write(buffer, buffer.remaining(), AudioTrack.WRITE_NON_BLOCKING)
+                verifyRequest = true
                 check(written >= 0) { "AudioTrack.write returned $written" }
                 if (written == 0) {
                     check(SystemClock.elapsedRealtime() - lastWrite < WRITE_TIMEOUT_MS) { "AudioTrack stopped accepting samples" }
                     Thread.sleep(1)
                     continue
                 }
-                lastWrite = SystemClock.elapsedRealtime()
-                offset += written
-                if (!playing && shouldContinue() && NativeBridge.nativeGetPlaybackRequest(session) == request) {
+                if (buffer.hasRemaining()) lastWrite = SystemClock.elapsedRealtime()
+                if (!playing && running && NativeBridge.nativeGetPlaybackRequest(session) == request) {
                     track.play()
                     playing = true
                 }
             }
-            if (request != 0L && playing && offset == output.size && NativeBridge.nativeGetPlaybackRequest(session) == request) {
+            if (request != 0L && playing && !buffer.hasRemaining() && NativeBridge.nativeGetPlaybackRequest(session) == request) {
                 NativeBridge.nativeReportPlayback(session, request, true)
             }
         }

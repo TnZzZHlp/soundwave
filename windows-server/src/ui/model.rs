@@ -37,6 +37,7 @@ pub(super) struct Controller {
     pub receivers: Vec<ReceiverSnapshot>,
     pub page: Page,
     pub notice: String,
+    registry_version: u64,
     desired: BTreeMap<u64, u16>,
     in_flight: BTreeMap<u64, VolumeRequest>,
 }
@@ -48,6 +49,7 @@ impl Controller {
             receivers: Vec::new(),
             page: Page::Receivers,
             notice: String::new(),
+            registry_version: 0,
             desired: BTreeMap::new(),
             in_flight: BTreeMap::new(),
         };
@@ -55,10 +57,19 @@ impl Controller {
         controller
     }
 
-    pub fn refresh(&mut self) {
-        self.receivers = self.server.registry.snapshots();
-        self.desired
-            .retain(|id, _| self.receivers.iter().any(|r| r.id == *id));
+    pub fn refresh(&mut self) -> bool {
+        let version = self.server.registry.version();
+        let changed = version != self.registry_version;
+        if changed {
+            self.receivers = self.server.registry.snapshots();
+            self.registry_version = version;
+            self.desired
+                .retain(|id, _| self.receivers.iter().any(|r| r.id == *id));
+        }
+        if self.in_flight.is_empty() {
+            return changed;
+        }
+        let pending_count = self.in_flight.len();
         self.in_flight.retain(|id, pending| {
             if !self.receivers.iter().any(|r| r.id == *id) {
                 return false;
@@ -79,6 +90,9 @@ impl Controller {
             true
         });
 
+        if self.in_flight.len() == pending_count {
+            return changed;
+        }
         let ready: Vec<(u64, u16)> = self
             .desired
             .iter()
@@ -103,6 +117,7 @@ impl Controller {
                 }
             }
         }
+        true
     }
 
     pub fn volume(&self, receiver: &ReceiverSnapshot) -> u16 {

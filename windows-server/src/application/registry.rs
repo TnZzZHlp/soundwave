@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -30,7 +30,13 @@ pub const AIRTIME_WARNING_RECEIVERS: usize = 4;
 /// Tracks connected receivers and dispatches per-device control messages.
 #[derive(Clone, Default)]
 pub struct ReceiverRegistry {
-    inner: Arc<Mutex<RegistryState>>,
+    inner: Arc<RegistryInner>,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    state: Mutex<RegistryState>,
+    version: AtomicU64,
 }
 
 #[derive(Default)]
@@ -101,6 +107,7 @@ impl ReceiverRegistry {
                     playback: Arc::new(AtomicBool::new(true)),
                 },
             );
+            self.inner.version.fetch_add(1, Ordering::Release);
             (id, state.receivers.len())
         };
 
@@ -126,6 +133,10 @@ impl ReceiverRegistry {
             registry: self.clone(),
             id,
         })
+    }
+
+    pub fn version(&self) -> u64 {
+        self.inner.version.load(Ordering::Acquire)
     }
 
     pub fn snapshots(&self) -> Vec<ReceiverSnapshot> {
@@ -204,7 +215,13 @@ impl ReceiverRegistry {
             .collect();
         let mut state = self.lock();
         if let Some(receiver) = state.receivers.get_mut(&id) {
-            receiver.device = Some(status.clone());
+            if let Some(previous) = &mut receiver.device {
+                previous.request_id = status.request_id;
+            }
+            if receiver.device.as_ref() != Some(&status) {
+                receiver.device = Some(status.clone());
+                self.inner.version.fetch_add(1, Ordering::Release);
+            }
             if status.request_id != 0 {
                 if receiver.replies.len() >= 32
                     && let Some(oldest) = receiver.replies.keys().next().copied()
@@ -222,6 +239,7 @@ impl ReceiverRegistry {
             let removed = state.receivers.remove(&id);
             if let Some(receiver) = &removed {
                 receiver.playback.store(false, Ordering::Release);
+                self.inner.version.fetch_add(1, Ordering::Release);
             }
             if state.receivers.len() <= AIRTIME_WARNING_RECEIVERS {
                 state.airtime_warned = false;
@@ -234,7 +252,10 @@ impl ReceiverRegistry {
     }
 
     fn lock(&self) -> MutexGuard<'_, RegistryState> {
-        self.inner.lock().unwrap_or_else(|error| error.into_inner())
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 }
 

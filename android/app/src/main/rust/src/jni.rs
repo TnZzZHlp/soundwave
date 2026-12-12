@@ -9,7 +9,7 @@ use audio_stream_protocol::{CHANNELS, DeviceStatus, SAMPLE_RATE};
 use jni::{
     EnvUnowned,
     errors::ThrowRuntimeExAndDefault,
-    objects::{JClass, JShortArray, JString, ReleaseMode},
+    objects::{JByteBuffer, JClass, JLongArray, JString},
     sys::{jboolean, jint, jlong},
 };
 use tokio::{runtime::Runtime, task::JoinHandle};
@@ -54,9 +54,11 @@ fn initialize() -> Result<(), ClientError> {
             .enable_time()
             .build()
             .map_err(|error| ClientError::Runtime(error.to_string()))?;
+        let state = Arc::new(SharedState::default());
+        ACTIVE_STATE.store(Some(state.clone()));
         *slot = Some(NativeEngine {
             runtime,
-            state: Arc::new(SharedState::default()),
+            state,
             session: None,
         });
     }
@@ -77,7 +79,6 @@ pub fn connect(host: &str, port: u16, fingerprint_text: &str) -> Result<(), Clie
         .as_mut()
         .ok_or_else(|| ClientError::Runtime("native engine was not initialized".to_owned()))?;
     engine.stop();
-    ACTIVE_STATE.store(Some(engine.state.clone()));
     engine.state.begin_connecting();
     engine.session = Some(engine.runtime.spawn(client::run_session(
         address,
@@ -109,6 +110,7 @@ pub fn shutdown() {
     };
     engine.stop();
     engine.state.set(ClientState::Disconnected);
+    ACTIVE_STATE.store(None);
     engine.runtime.shutdown_timeout(Duration::from_millis(500));
 }
 
@@ -121,77 +123,61 @@ fn playback_for(session: jlong) -> Option<Arc<PlaybackSession>> {
     active_playback().filter(|playback| playback.id == session)
 }
 
-fn read_pcm(session: jlong, output: &mut [i16]) -> usize {
-    if let Some(playback) = playback_for(session) {
-        if playback.device.read_tone(output) {
-            output.len()
-        } else {
-            playback.ring.read_into(output)
-        }
-    } else {
-        output.fill(0);
-        0
-    }
-}
-
 pub fn state() -> ClientState {
-    engine_slot()
-        .lock()
-        .ok()
-        .and_then(|engine| engine.as_ref().map(|engine| engine.state.state()))
-        .unwrap_or(ClientState::Idle)
+    with_state(ClientState::Idle, SharedState::state)
 }
 
 pub fn last_error() -> String {
-    engine_slot()
-        .lock()
-        .ok()
-        .and_then(|engine| engine.as_ref().map(|engine| engine.state.last_error()))
-        .unwrap_or_default()
+    with_state(String::new(), SharedState::last_error)
 }
 
 pub fn received_packets() -> u64 {
-    with_state(super::state::SharedState::received_packets)
+    with_state(0, SharedState::received_packets)
 }
 
 pub fn lost_packets() -> u64 {
-    with_state(super::state::SharedState::lost_packets)
+    with_state(0, SharedState::lost_packets)
 }
 
 pub fn late_packets() -> u64 {
-    with_state(super::state::SharedState::late_packets)
+    with_state(0, SharedState::late_packets)
 }
 
 pub fn underruns() -> u64 {
     active_playback().map_or(0, |playback| playback.ring.underruns())
 }
 
+fn playback_buffer_ms(playback: &PlaybackSession) -> u64 {
+    playback.ring.available_samples() as u64 * 1_000
+        / (u64::from(SAMPLE_RATE) * u64::from(CHANNELS))
+}
+
 pub fn buffer_duration_ms() -> u64 {
-    active_playback().map_or(0, |playback| {
-        playback.ring.available_samples() as u64 * 1_000
-            / (u64::from(SAMPLE_RATE) * u64::from(CHANNELS))
+    with_state(0, |state| {
+        state
+            .playback
+            .load()
+            .as_deref()
+            .map_or(0, playback_buffer_ms)
     })
 }
 
 pub fn jitter_buffer_ms() -> u64 {
-    if state() == ClientState::Connected {
-        with_state(SharedState::jitter_buffer_ms)
-    } else {
-        0
-    }
+    with_state(0, |state| {
+        if state.state() == ClientState::Connected {
+            state.jitter_buffer_ms()
+        } else {
+            0
+        }
+    })
 }
 
 pub fn estimated_latency_ms() -> u64 {
-    let Some((rtt_half, jitter_buffer_ms)) = engine_slot().lock().ok().and_then(|engine| {
-        engine.as_ref().and_then(|engine| {
-            (engine.state.state() == ClientState::Connected)
-                .then(|| (engine.state.rtt_ms() / 2, engine.state.jitter_buffer_ms()))
+    with_state(0, |state| {
+        state.playback.load().as_deref().map_or(0, |playback| {
+            state.rtt_ms() / 2 + playback_buffer_ms(playback) + state.jitter_buffer_ms()
         })
-    }) else {
-        return 0;
-    };
-    // This is deliberately an estimate, not a claim about speaker output time.
-    rtt_half + buffer_duration_ms() + jitter_buffer_ms
+    })
 }
 
 /// Maps an unsigned counter to the Java `long` return type, saturating
@@ -200,12 +186,8 @@ fn to_jlong(value: u64) -> jlong {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn with_state(callback: impl FnOnce(&SharedState) -> u64) -> u64 {
-    engine_slot()
-        .lock()
-        .ok()
-        .and_then(|engine| engine.as_ref().map(|engine| callback(&engine.state)))
-        .unwrap_or(0)
+fn with_state<T>(default: T, callback: impl FnOnce(&SharedState) -> T) -> T {
+    ACTIVE_STATE.load().as_deref().map_or(default, callback)
 }
 
 fn record_connect_error(error: &ClientError) {
@@ -467,9 +449,8 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeGetPlayba
 ) -> jlong {
     unowned_env
         .with_env(|_| -> jni::errors::Result<jlong> {
-            Ok(playback_for(session).map_or(0, |playback| {
-                jlong::try_from(playback.device.playback_request()).unwrap_or(0)
-            }))
+            Ok(playback_for(session)
+                .map_or(-1, |playback| to_jlong(playback.device.playback_request())))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -548,20 +529,42 @@ pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReportDev
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReadPcm<'local>(
+pub extern "system" fn Java_com_example_audiostream_NativeBridge_nativeReadPcmDirect<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
     session: jlong,
-    output: JShortArray<'local>,
+    output: JByteBuffer<'local>,
+    playback_request_out: JLongArray<'local>,
 ) -> jint {
     unowned_env
         .with_env(|env| -> jni::errors::Result<jint> {
-            // SAFETY: AudioService owns this ShortArray for its one playback
-            // thread and never accesses it concurrently. We only fill it from
-            // the lock-free PCM ring and make no JNI calls while it is borrowed.
-            let mut elements = unsafe { output.get_elements(env, ReleaseMode::CopyBack)? };
-            let samples = jint::try_from(read_pcm(session, &mut elements)).unwrap_or(jint::MAX);
-            Ok(samples)
+            let Some(playback) = playback_for(session) else {
+                return Ok(-1);
+            };
+            let request_before = playback.device.playback_request();
+            if playback_request_out.len(env)? > 0 {
+                playback_request_out.set_region(env, 0, &[to_jlong(request_before)])?;
+            }
+
+            let address = env.get_direct_buffer_address(&output)?.cast::<i16>();
+            let capacity = env.get_direct_buffer_capacity(&output)?;
+            if address.is_null() || !address.is_aligned() || capacity < 2 || capacity % 2 != 0 {
+                env.throw_new(
+                    jni::jni_str!("java/lang/IllegalArgumentException"),
+                    jni::jni_str!("Expected an aligned direct PCM buffer of whole i16 samples"),
+                )?;
+                return Ok(0);
+            }
+            let samples = unsafe { std::slice::from_raw_parts_mut(address, capacity / 2) };
+            let count = if playback.device.read_tone(samples) {
+                samples.len()
+            } else {
+                playback.ring.read_into(samples)
+            };
+            if playback.device.playback_request() != request_before {
+                return Ok(-2);
+            }
+            Ok(jint::try_from(count).unwrap_or(jint::MAX))
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }

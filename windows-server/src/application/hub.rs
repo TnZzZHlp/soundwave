@@ -4,7 +4,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
 };
 
 use anyhow::Context;
@@ -182,16 +181,20 @@ fn start_wasapi_capture(
         .name("capture-fanout".to_owned())
         .spawn(move || {
             let _cancel_on_exit = publisher_stop.clone().drop_guard();
+            let mut reusable = None;
             while !publisher_stop.is_cancelled() {
-                match receiver.recv_timeout(Duration::from_millis(100)) {
-                    Ok(block) => {
-                        // A send error only means no receiver is listening right
-                        // now; capture keeps running for the session.
-                        let _ = publish.send(Arc::new(block));
-                    }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                }
+                let Ok(block) = receiver.recv() else {
+                    break;
+                };
+                let shared = if let Some(shared) = &mut reusable
+                    && let Some(previous) = Arc::get_mut(shared)
+                {
+                    *previous = block;
+                    shared
+                } else {
+                    reusable.insert(Arc::new(block))
+                };
+                let _ = publish.send(Arc::clone(shared));
             }
             debug!("capture fan-out thread stopped");
         });
@@ -213,7 +216,7 @@ fn start_wasapi_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::{sync::atomic::AtomicUsize, time::Duration};
 
     /// A capture handle whose "capture thread" only records that it was
     /// stopped, so refcount behaviour is testable without a WASAPI device.
@@ -271,6 +274,7 @@ mod tests {
         blocks
             .send(Arc::new(PcmBlock {
                 timestamp: 42,
+                is_silent: false,
                 samples: [1; PcmBlock::SAMPLE_COUNT],
             }))
             .unwrap();
@@ -348,10 +352,12 @@ mod tests {
 #[cfg(test)]
 mod broadcast_tests {
     use super::*;
+    use std::time::Duration;
 
     fn block(timestamp: u64) -> PcmBlock {
         PcmBlock {
             timestamp,
+            is_silent: true,
             samples: [0; PcmBlock::SAMPLE_COUNT],
         }
     }

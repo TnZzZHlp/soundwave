@@ -25,6 +25,7 @@ pub struct ReceiverPipeline {
     adaptation_cooldown_packets: usize,
     cooldown_after_adjustment_packets: usize,
     last_underruns: u64,
+    received_packets: u64,
 }
 
 impl ReceiverPipeline {
@@ -80,6 +81,7 @@ impl ReceiverPipeline {
             adaptation_cooldown_packets: cooldown_after_adjustment_packets,
             cooldown_after_adjustment_packets,
             last_underruns,
+            received_packets: 0,
         })
     }
 
@@ -96,24 +98,26 @@ impl ReceiverPipeline {
     }
 
     pub fn handle_packet(&mut self, packet: AudioPacket) {
-        self.state.add_received();
+        self.received_packets = self.received_packets.wrapping_add(1);
+        self.state.set_received_packets(self.received_packets);
         let underruns = self.ring.underruns();
         let underrun_detected = underruns > self.last_underruns;
         self.last_underruns = underruns;
         let lost_before = self.jitter.lost_packets();
         let late_before = self.jitter.late_packets();
-        for output in self.jitter.push(packet) {
-            match output {
-                JitterOutput::Audio(packet) => self.ring.write_pcm_le(&packet.payload),
-                JitterOutput::Silence => self.ring.write_silence(self.samples_per_packet),
-            }
+        self.jitter.push_with(packet, |output| match output {
+            JitterOutput::Audio(packet) => self.ring.write_pcm_le(&packet.payload),
+            JitterOutput::Silence => self.ring.write_silence(self.samples_per_packet),
+        });
+        let lost_delta = self.jitter.lost_packets().saturating_sub(lost_before);
+        let late_delta = self.jitter.late_packets().saturating_sub(late_before);
+        if lost_delta != 0 {
+            self.state.add_lost(lost_delta);
         }
-        self.state
-            .add_lost(self.jitter.lost_packets().saturating_sub(lost_before));
-        let late_packets = self.jitter.late_packets();
-        self.state
-            .add_late(late_packets.saturating_sub(late_before));
-        self.adjust_jitter_after_stutter(underrun_detected || late_packets > late_before);
+        if late_delta != 0 {
+            self.state.add_late(late_delta);
+        }
+        self.adjust_jitter_after_stutter(underrun_detected || late_delta != 0);
     }
 
     fn adjust_jitter_after_stutter(&mut self, stutter_detected: bool) {

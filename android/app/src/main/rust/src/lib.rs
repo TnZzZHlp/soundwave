@@ -9,6 +9,8 @@ mod error;
 mod jitter;
 mod jni;
 mod media_state;
+#[cfg(test)]
+mod perf_bench;
 mod receiver;
 mod ring_buffer;
 mod state;

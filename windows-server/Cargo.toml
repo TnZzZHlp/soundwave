@@ -4,24 +4,28 @@ version.workspace = true
 edition.workspace = true
 rust-version = "1.89"
 license.workspace = true
+authors.workspace = true
 
 [dependencies]
+audio-stream-transport = { path = "../crates/transport" }
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 audio-stream-protocol = { path = "../crates/protocol" }
-audio-stream-transport = { path = "../crates/transport" }
 bytes.workspace = true
 clap.workspace = true
 crossbeam-channel.workspace = true
+gpui.workspace = true
+qrcodegen.workspace = true
 quinn.workspace = true
+raw-window-handle.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-thiserror.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-gpui.workspace = true
-raw-window-handle.workspace = true
-qrcodegen.workspace = true
 wasapi.workspace = true
 windows.workspace = true
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

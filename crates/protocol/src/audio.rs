@@ -1,4 +1,4 @@
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::PacketError;
 
@@ -35,9 +35,49 @@ impl AudioPacket {
         encoded.freeze()
     }
 
+    pub fn encode_i16_pcm_into(
+        sequence: u32,
+        timestamp: u64,
+        samples: &[i16],
+        buf: &mut BytesMut,
+    ) -> Bytes {
+        let len = AUDIO_PACKET_HEADER_LEN + size_of_val(samples);
+        buf.clear();
+        buf.reserve(len);
+        buf.put_u32(sequence);
+        buf.put_u64(timestamp);
+        buf.resize(len, 0);
+        for (dst, sample) in buf[AUDIO_PACKET_HEADER_LEN..]
+            .chunks_exact_mut(2)
+            .zip(samples)
+        {
+            dst.copy_from_slice(&sample.to_le_bytes());
+        }
+        buf.split().freeze()
+    }
+
     /// Parses a packet from its wire format.
     pub fn decode(encoded: impl AsRef<[u8]>) -> Result<Self, PacketError> {
         let encoded = encoded.as_ref();
+        let (sequence, timestamp) = Self::decode_header(encoded)?;
+        Ok(Self {
+            sequence,
+            timestamp,
+            payload: Bytes::copy_from_slice(&encoded[AUDIO_PACKET_HEADER_LEN..]),
+        })
+    }
+
+    pub fn decode_bytes(mut encoded: Bytes) -> Result<Self, PacketError> {
+        let (sequence, timestamp) = Self::decode_header(&encoded)?;
+        encoded.advance(AUDIO_PACKET_HEADER_LEN);
+        Ok(Self {
+            sequence,
+            timestamp,
+            payload: encoded,
+        })
+    }
+
+    fn decode_header(mut encoded: &[u8]) -> Result<(u32, u64), PacketError> {
         if encoded.len() < AUDIO_PACKET_HEADER_LEN {
             return Err(PacketError::TooShort {
                 actual: encoded.len(),
@@ -45,23 +85,7 @@ impl AudioPacket {
             });
         }
 
-        let sequence = u32::from_be_bytes([encoded[0], encoded[1], encoded[2], encoded[3]]);
-        let timestamp = u64::from_be_bytes([
-            encoded[4],
-            encoded[5],
-            encoded[6],
-            encoded[7],
-            encoded[8],
-            encoded[9],
-            encoded[10],
-            encoded[11],
-        ]);
-
-        Ok(Self {
-            sequence,
-            timestamp,
-            payload: Bytes::copy_from_slice(&encoded[AUDIO_PACKET_HEADER_LEN..]),
-        })
+        Ok((encoded.get_u32(), encoded.get_u64()))
     }
 }
 
@@ -85,7 +109,19 @@ mod tests {
                 0x78, 0x56
             ]
         );
-        assert_eq!(AudioPacket::decode(encoded).unwrap(), packet);
+        assert_eq!(AudioPacket::decode(&encoded).unwrap(), packet);
+        let mut slab = BytesMut::with_capacity(64);
+        let pcm = AudioPacket::encode_i16_pcm_into(
+            packet.sequence,
+            packet.timestamp,
+            &[0x1234, 0x5678],
+            &mut slab,
+        );
+        assert_eq!(pcm, encoded);
+        let payload_ptr = pcm[AUDIO_PACKET_HEADER_LEN..].as_ptr();
+        let decoded = AudioPacket::decode_bytes(pcm).unwrap();
+        assert_eq!(decoded.payload.as_ptr(), payload_ptr);
+        assert_eq!(decoded, packet);
     }
 
     #[test]

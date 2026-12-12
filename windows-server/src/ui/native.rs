@@ -40,7 +40,7 @@ pub(super) fn show(window: &Window) {
     }
 }
 
-pub(super) fn show_hwnd(hwnd: HWND) {
+fn show_hwnd(hwnd: HWND) {
     let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
     let _ = unsafe { SetForegroundWindow(hwnd) };
 }

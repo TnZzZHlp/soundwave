@@ -2,7 +2,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -14,7 +14,7 @@ use audio_stream_protocol::{
 use audio_stream_transport::{
     CONTROL_TIMEOUT, ControlReader, ControlWriter, DatagramSender, TransportError,
 };
-use bytes::Bytes;
+use bytes::BytesMut;
 use quinn::Connection;
 use tokio::{sync::broadcast, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -33,9 +33,9 @@ pub use crate::audio::transmission::AudioTransmissionGate;
 
 #[derive(Default)]
 pub struct StreamCounters {
-    pub packets_sent: AtomicU64,
-    pub packets_dropped: AtomicU64,
-    pub blocks_skipped: AtomicU64,
+    pub packets_sent: u64,
+    pub packets_dropped: u64,
+    pub blocks_skipped: u64,
 }
 
 pub struct Handshake {
@@ -125,7 +125,7 @@ pub async fn send_datagrams(
     mut frames: broadcast::Receiver<Arc<PcmBlock>>,
     frame_duration_ms: u8,
     stop: CancellationToken,
-    counters: Arc<StreamCounters>,
+    counters: &mut StreamCounters,
     transmission: AudioTransmissionGate,
     output: ReceiverOutput,
 ) -> Result<(), TransportError> {
@@ -168,7 +168,7 @@ pub async fn send_datagrams(
                 let allowed = playback.load(Ordering::Acquire);
                 let (send, changed) = silence.update(
                     block.timestamp,
-                    block.samples.iter().all(|&sample| sample == 0),
+                    block.is_silent,
                     transmission.is_enabled() && allowed,
                 );
                 if changed {
@@ -182,19 +182,10 @@ pub async fn send_datagrams(
                 if !send {
                     continue;
                 }
-                let block = Arc::try_unwrap(block).unwrap_or_else(|shared| PcmBlock {
-                    timestamp: shared.timestamp,
-                    samples: shared.samples,
-                });
-                match packetizer.send_block(&sender, block, &counters, &transmission) {
-                    Ok(()) => {}
-                    Err(error) => break Err(error),
-                }
+                packetizer.send_block(&sender, &block, counters, &transmission)?;
             }
             Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                counters
-                    .blocks_skipped
-                    .fetch_add(skipped, Ordering::Relaxed);
+                counters.blocks_skipped += skipped;
                 packetizer.pending_tail = None;
             }
             Ok(Err(broadcast::error::RecvError::Closed)) => break Ok(()),
@@ -254,6 +245,7 @@ struct Packetizer {
     frame_duration_ms: u8,
     samples_per_packet: usize,
     pending_tail: Option<PendingTail>,
+    slab: BytesMut,
 }
 
 struct PendingTail {
@@ -268,56 +260,56 @@ impl Packetizer {
             frame_duration_ms,
             samples_per_packet: samples_per_packet(frame_duration_ms),
             pending_tail: None,
+            slab: BytesMut::with_capacity(64 * 1024),
         }
     }
 
     fn send_block(
         &mut self,
         sender: &DatagramSender,
-        block: PcmBlock,
-        counters: &StreamCounters,
+        block: &PcmBlock,
+        counters: &mut StreamCounters,
         transmission: &AudioTransmissionGate,
     ) -> Result<(), TransportError> {
         if !transmission.is_enabled() {
             return Ok(());
         }
 
-        let mut sequence = self.sequence;
         let mut send_error = None;
-        self.for_each_packet(block, |timestamp, samples| {
+        self.for_each_packet(block, |packetizer, timestamp, samples| {
             if !transmission.is_enabled() {
                 return false;
             }
-            let mut payload = Vec::with_capacity(std::mem::size_of_val(samples));
-            for sample in samples {
-                payload.extend_from_slice(&sample.to_le_bytes());
-            }
-            let packet = AudioPacket::new(sequence, timestamp, Bytes::from(payload));
-            sequence = sequence.wrapping_add(1);
+            let encoded = AudioPacket::encode_i16_pcm_into(
+                packetizer.sequence,
+                timestamp,
+                samples,
+                &mut packetizer.slab,
+            );
+            packetizer.sequence = packetizer.sequence.wrapping_add(1);
 
-            match sender.send(&packet) {
+            match sender.send_encoded(encoded) {
                 Ok(()) => {
-                    counters.packets_sent.fetch_add(1, Ordering::Relaxed);
+                    counters.packets_sent += 1;
                     true
                 }
                 Err(error) => {
-                    counters.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                    counters.packets_dropped += 1;
                     send_error = Some(error);
                     false
                 }
             }
         });
 
-        self.sequence = sequence;
         match send_error {
             Some(error) => Err(error),
             None => Ok(()),
         }
     }
 
-    fn for_each_packet<F>(&mut self, block: PcmBlock, mut callback: F)
+    fn for_each_packet<F>(&mut self, block: &PcmBlock, mut callback: F)
     where
-        F: FnMut(u64, &[i16]) -> bool,
+        F: FnMut(&mut Self, u64, &[i16]) -> bool,
     {
         if self.frame_duration_ms == 4 {
             self.for_each_four_ms_packet(block, callback);
@@ -327,15 +319,15 @@ impl Packetizer {
         for (index, samples) in block.samples.chunks(self.samples_per_packet).enumerate() {
             let timestamp =
                 block.timestamp + (index * self.samples_per_packet / CHANNELS as usize) as u64;
-            if !callback(timestamp, samples) {
+            if !callback(self, timestamp, samples) {
                 break;
             }
         }
     }
 
-    fn for_each_four_ms_packet<F>(&mut self, block: PcmBlock, mut callback: F)
+    fn for_each_four_ms_packet<F>(&mut self, block: &PcmBlock, mut callback: F)
     where
-        F: FnMut(u64, &[i16]) -> bool,
+        F: FnMut(&mut Self, u64, &[i16]) -> bool,
     {
         let mut offset = 0;
         if let Some(tail) = self.pending_tail.take() {
@@ -348,7 +340,7 @@ impl Packetizer {
                 samples[FOUR_MS_TAIL_SAMPLES..].copy_from_slice(
                     &block.samples[..FOUR_MS_PACKET_SAMPLES - FOUR_MS_TAIL_SAMPLES],
                 );
-                if !callback(tail.timestamp, &samples) {
+                if !callback(self, tail.timestamp, &samples) {
                     return;
                 }
                 offset = FOUR_MS_PACKET_SAMPLES - FOUR_MS_TAIL_SAMPLES;
@@ -358,6 +350,7 @@ impl Packetizer {
         while offset + FOUR_MS_PACKET_SAMPLES <= block.samples.len() {
             let timestamp = block.timestamp + (offset / CHANNELS as usize) as u64;
             if !callback(
+                self,
                 timestamp,
                 &block.samples[offset..offset + FOUR_MS_PACKET_SAMPLES],
             ) {
@@ -511,13 +504,14 @@ mod tests {
     fn block(timestamp: u64) -> PcmBlock {
         PcmBlock {
             timestamp,
+            is_silent: true,
             samples: [0; PcmBlock::SAMPLE_COUNT],
         }
     }
 
     fn packet_shapes(packetizer: &mut Packetizer, block: PcmBlock) -> Vec<(u64, usize)> {
         let mut packets = Vec::new();
-        packetizer.for_each_packet(block, |timestamp, samples| {
+        packetizer.for_each_packet(&block, |_, timestamp, samples| {
             packets.push((timestamp, samples.len()));
             true
         });

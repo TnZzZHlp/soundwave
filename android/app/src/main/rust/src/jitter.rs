@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use audio_stream_protocol::AudioPacket;
 
 /// One item ready to enter the PCM ring. Lost packets intentionally become
@@ -12,7 +10,10 @@ pub enum JitterOutput {
 
 pub struct JitterBuffer {
     expected_sequence: Option<u32>,
-    packets: BTreeMap<u32, AudioPacket>,
+    slots: Vec<Option<AudioPacket>>,
+    mask: usize,
+    occupied: Vec<usize>,
+    buffered: usize,
     target_packets: usize,
     max_packets: usize,
     started: bool,
@@ -23,11 +24,16 @@ pub struct JitterBuffer {
 impl JitterBuffer {
     pub fn new(target_packets: usize) -> Self {
         let target_packets = target_packets.max(1);
+        let max_packets = target_packets.saturating_mul(3).max(4);
+        let size = (max_packets + 1).next_power_of_two();
         Self {
             expected_sequence: None,
-            packets: BTreeMap::new(),
+            slots: vec![None; size],
+            mask: size - 1,
+            occupied: Vec::with_capacity(size),
+            buffered: 0,
             target_packets,
-            max_packets: target_packets.saturating_mul(3).max(4),
+            max_packets,
             started: false,
             lost_packets: 0,
             late_packets: 0,
@@ -35,26 +41,60 @@ impl JitterBuffer {
     }
 
     pub fn restart(&mut self, next_sequence: u32) {
-        self.packets.clear();
+        self.clear_slots();
         self.expected_sequence = Some(next_sequence);
         self.started = false;
     }
 
+    fn clear_slots(&mut self) {
+        for index in self.occupied.drain(..) {
+            self.slots[index] = None;
+        }
+        self.buffered = 0;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn push(&mut self, packet: AudioPacket) -> Vec<JitterOutput> {
-        let expected = self.expected_sequence.get_or_insert(packet.sequence);
-        if self.packets.contains_key(&packet.sequence) {
-            // Ignore a duplicate while the original is still buffered so it
-            // does not corrupt the late-packet diagnostic counter.
-            return Vec::new();
+        let mut outputs = Vec::new();
+        self.push_with(packet, |output| outputs.push(output));
+        outputs
+    }
+
+    pub fn push_with<F: FnMut(JitterOutput)>(&mut self, packet: AudioPacket, mut emit: F) {
+        let sequence = packet.sequence;
+        let expected = *self.expected_sequence.get_or_insert(sequence);
+        if self.started && self.buffered == 0 && sequence == expected {
+            self.expected_sequence = Some(expected.wrapping_add(1));
+            emit(JitterOutput::Audio(packet));
+            return;
         }
-        if sequence_is_before(packet.sequence, *expected) {
-            // A duplicate or reordered packet arriving after playback passed
-            // this sequence is too late to play.
+        if sequence_is_before(sequence, expected) {
             self.late_packets = self.late_packets.saturating_add(1);
-            return Vec::new();
+            return;
         }
-        self.packets.insert(packet.sequence, packet);
-        self.drain_ready()
+
+        let distance = sequence.wrapping_sub(expected) as usize;
+        if distance > self.max_packets {
+            let missing = distance - self.buffered;
+            self.lost_packets = self.lost_packets.saturating_add(missing as u64);
+            self.clear_slots();
+            self.expected_sequence = Some(sequence);
+        }
+
+        let index = sequence as usize & self.mask;
+        if self.slots[index].is_some() {
+            return;
+        }
+        self.slots[index] = Some(packet);
+        self.occupied.push(index);
+        self.buffered += 1;
+        if !self.started {
+            if self.buffered < self.target_packets {
+                return;
+            }
+            self.started = true;
+        }
+        self.drain_ready(emit);
     }
 
     pub const fn lost_packets(&self) -> u64 {
@@ -83,6 +123,18 @@ impl JitterBuffer {
             .saturating_add(additional_packets.max(1))
             .min(maximum_packets);
         self.max_packets = self.target_packets.saturating_mul(3).max(4);
+        if self.max_packets > self.mask {
+            let size = (self.max_packets + 1).next_power_of_two();
+            self.mask = size - 1;
+            let mut slots = vec![None; size];
+            self.occupied.reserve(size - self.buffered);
+            for index in &mut self.occupied {
+                let packet = self.slots[*index].take().unwrap();
+                *index = packet.sequence as usize & self.mask;
+                slots[*index] = Some(packet);
+            }
+            self.slots = slots;
+        }
         true
     }
 
@@ -99,64 +151,34 @@ impl JitterBuffer {
         }
     }
 
-    fn drain_ready(&mut self) -> Vec<JitterOutput> {
-        if !self.started {
-            if self.packets.len() < self.target_packets {
-                return Vec::new();
-            }
-            self.started = true;
-        }
-
-        let mut output = Vec::new();
-        while let Some(expected) = self.expected_sequence {
-            if let Some(packet) = self.packets.remove(&expected) {
-                self.expected_sequence = Some(expected.wrapping_add(1));
-                output.push(JitterOutput::Audio(packet));
-                continue;
-            }
-
-            let Some(next_sequence) = self.next_buffered_sequence(expected) else {
+    fn drain_ready(&mut self, mut emit: impl FnMut(JitterOutput)) {
+        let mut expected = self.expected_sequence.unwrap();
+        while self.buffered != 0 {
+            let index = expected as usize & self.mask;
+            let output = if let Some(packet) = self.slots[index].take() {
+                self.buffered -= 1;
+                JitterOutput::Audio(packet)
+            } else if self.buffered >= self.reorder_wait_packets() {
+                self.lost_packets = self.lost_packets.saturating_add(1);
+                JitterOutput::Silence
+            } else {
                 break;
             };
-            let missing = next_sequence.wrapping_sub(expected);
-            if u64::from(missing) > self.max_packets as u64 {
-                // An old packet cannot arrive within the bounded jitter window;
-                // skip directly to the nearest buffered packet instead of
-                // allocating one silence item per missing sequence.
-                self.lost_packets = self.lost_packets.saturating_add(u64::from(missing));
-                self.expected_sequence = Some(next_sequence);
-                continue;
-            }
-            if self.packets.len() < self.reorder_wait_packets()
-                && self.packets.len() < self.max_packets
-            {
-                break;
-            }
-
-            self.expected_sequence = Some(expected.wrapping_add(1));
-            self.lost_packets = self.lost_packets.saturating_add(1);
-            output.push(JitterOutput::Silence);
+            expected = expected.wrapping_add(1);
+            emit(output);
         }
-        output
-    }
-
-    fn next_buffered_sequence(&self, expected: u32) -> Option<u32> {
-        self.packets
-            .keys()
-            .copied()
-            .filter(|sequence| sequence_is_after(*sequence, expected))
-            .min_by_key(|sequence| sequence.wrapping_sub(expected))
+        self.expected_sequence = Some(expected);
+        if self.buffered == 0 {
+            self.occupied.clear();
+        } else if self.buffered != self.occupied.len() {
+            self.occupied.retain(|&index| self.slots[index].is_some());
+        }
     }
 }
 
 pub(super) const fn sequence_is_before(sequence: u32, reference: u32) -> bool {
     let distance = sequence.wrapping_sub(reference);
     distance != 0 && distance >= (1_u32 << 31)
-}
-
-const fn sequence_is_after(sequence: u32, reference: u32) -> bool {
-    let distance = sequence.wrapping_sub(reference);
-    distance != 0 && distance < (1_u32 << 31)
 }
 
 #[cfg(test)]
@@ -266,6 +288,29 @@ mod tests {
         let _ = jitter.push(packet(4));
         assert_eq!(sequences(jitter.push(packet(5))), vec![0, 4, 5]);
         assert_eq!(jitter.lost_packets(), 1);
+    }
+
+    #[test]
+    fn increasing_target_reindexes_buffered_packets() {
+        let mut jitter = JitterBuffer::new(2);
+        let _ = jitter.push(packet(6));
+        let _ = jitter.push(packet(7));
+        assert!(jitter.push(packet(9)).is_empty());
+        assert!(jitter.increase_target(2, 10));
+        assert!(jitter.push(packet(9)).is_empty());
+        assert_eq!(sequences(jitter.push(packet(8))), vec![8, 9]);
+        assert_eq!(jitter.lost_packets(), 0);
+    }
+
+    #[test]
+    fn far_gap_across_wrap_counts_only_missing_sequences() {
+        let mut jitter = JitterBuffer::new(2);
+        let _ = jitter.push(packet(u32::MAX - 3));
+        let _ = jitter.push(packet(u32::MAX - 2));
+        assert!(jitter.push(packet(u32::MAX)).is_empty());
+        assert_eq!(sequences(jitter.push(packet(7))), vec![7]);
+        assert_eq!(jitter.lost_packets(), 8);
+        assert_eq!(sequences(jitter.push(packet(8))), vec![8]);
     }
 
     #[test]

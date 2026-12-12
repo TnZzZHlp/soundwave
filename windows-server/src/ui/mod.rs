@@ -37,6 +37,8 @@ pub(crate) fn run(model: crate::application::state::ServerState) -> anyhow::Resu
                     title: Some("Soundwave 服务端".into()),
                     ..Default::default()
                 }),
+                focus: false,
+                show: false,
                 app_id: Some("Soundwave.Server".into()),
                 ..Default::default()
             },
@@ -50,14 +52,9 @@ pub(crate) fn run(model: crate::application::state::ServerState) -> anyhow::Resu
                 })
             },
         );
-        match result {
-            Ok(handle) => {
-                let _ = handle.update(cx, |_, window, _| native::show(window));
-            }
-            Err(error) => {
-                *startup_failure.borrow_mut() = Some(error);
-                cx.quit();
-            }
+        if let Err(error) = result {
+            *startup_failure.borrow_mut() = Some(error);
+            cx.quit();
         }
     });
     shutdown.cancel();

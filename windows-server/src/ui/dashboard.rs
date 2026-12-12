@@ -58,6 +58,7 @@ pub(super) struct Dashboard {
     pub(super) controller: Controller,
     pub(super) tray_menu: Option<WindowHandle<super::tray_menu::TrayMenu>>,
     pub(super) icons: Option<Rc<AppIcons>>,
+    main_window: AnyWindowHandle,
     main_hwnd: Option<HWND>,
     last_audio_enabled: bool,
     matrix: Result<QrCode, String>,
@@ -91,6 +92,7 @@ impl Dashboard {
             while let Some(command) = receiver.recv().await {
                 let result = this.update_in(cx, |this, window, cx| {
                     if matches!(command, Command::Show(_)) {
+                        window.activate_window();
                         native::show(window);
                     }
                     this.dispatch(command, window, cx);
@@ -104,13 +106,14 @@ impl Dashboard {
             loop {
                 Timer::after(Duration::from_millis(100)).await;
                 let result = this.update_in(cx, |this, _, cx| {
-                    this.controller.refresh();
-                    this.sync_icons();
                     if this.controller.server.shutdown.is_cancelled() {
                         cx.quit();
                         return false;
                     }
-                    cx.notify();
+                    let receivers_changed = this.controller.refresh();
+                    if this.sync_icons() || receivers_changed {
+                        cx.notify();
+                    }
                     true
                 });
                 if !matches!(result, Ok(true)) {
@@ -118,12 +121,14 @@ impl Dashboard {
                 }
             }
         });
+        let main_window = window.window_handle();
         let main_hwnd = native::hwnd(window).ok();
         let last_audio_enabled = model.transmission.is_enabled();
         Self {
             controller: Controller::new(model),
             tray_menu: None,
             icons,
+            main_window,
             main_hwnd,
             last_audio_enabled,
             matrix,
@@ -135,17 +140,21 @@ impl Dashboard {
         }
     }
 
-    pub(super) fn show_main(&mut self) {
+    pub(super) fn show_main(&mut self, cx: &mut Context<Self>) {
         self.dragging = None;
-        if let Some(hwnd) = self.main_hwnd {
-            native::show_hwnd(hwnd);
-        }
+        let main_window = self.main_window;
+        cx.defer(move |cx| {
+            let _ = main_window.update(cx, |_, window, _| {
+                window.activate_window();
+                native::show(window);
+            });
+        });
     }
 
-    fn sync_icons(&mut self) {
+    fn sync_icons(&mut self) -> bool {
         let enabled = self.controller.server.transmission.is_enabled();
         if enabled == self.last_audio_enabled {
-            return;
+            return false;
         }
         self.last_audio_enabled = enabled;
         self.tray.sync_icon(enabled);
@@ -155,6 +164,7 @@ impl Dashboard {
                 native::set_hwnd_icons(hwnd, pair);
             }
         }
+        true
     }
 
     pub(super) fn dispatch(
